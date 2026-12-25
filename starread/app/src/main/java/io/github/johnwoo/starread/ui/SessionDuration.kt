@@ -1,13 +1,16 @@
 package io.github.johnwoo.starread.ui
 
-/** 单次阅读时长格式化:"1 小时 3 分" / "3 分 12 秒" / "18 秒"。 */
+/**
+ * 阅读时长展示格式化:只精确到分,不足一分钟按一分钟算(向上取整)。
+ * 超过一小时进位为「N 时 M 分」。
+ */
 fun formatSessionDuration(sec: Long): String {
-    val h = sec / 3600
-    val m = (sec % 3600) / 60
-    val s = sec % 60
+    val totalMin = ((sec + 59) / 60).coerceAtLeast(1)
+    val h = totalMin / 60
+    val m = totalMin % 60
     return when {
-        h > 0 -> "$h 小时 $m 分"
-        m > 0 -> "$m 分 $s 秒"
-        else -> "$s 秒"
+        h > 0 && m > 0 -> "$h 时 $m 分"
+        h > 0 -> "$h 时"
+        else -> "$m 分"
     }
 }
