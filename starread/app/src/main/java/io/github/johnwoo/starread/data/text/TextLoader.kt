@@ -75,15 +75,24 @@ class TextLoader @Inject constructor(
             val (charset, skip) = CharsetDetector.streamingCharset(result, probe)
 
             // 2) 单遍管线:前缀(去 BOM)接原流,解码/归一化/排版一气呵成
-            val merged = SequenceInputStream(
-                ByteArrayInputStream(probe, skip, probe.size - skip),
-                /** 收尾时不关闭原流(由外层 use 统一负责)。 */
-                object : FilterInputStream(input) {
-                    override fun close() { /* no-op */ }
-                },
+            val counted = CountingStream(
+                SequenceInputStream(
+                    ByteArrayInputStream(probe, skip, probe.size - skip),
+                    /** 收尾时不关闭原流(由外层 use 统一负责)。 */
+                    object : FilterInputStream(input) {
+                        override fun close() { /* no-op */ }
+                    },
+                )
             )
             val out = StringBuilder(DEFAULT_CAPACITY)
-            streamingLoad(merged, charset, smartFormat, out)
+            streamingLoad(counted, charset, smartFormat, out)
+            if (counted.bytes > WARN_BYTES) {
+                android.util.Log.w(
+                    "StarRead",
+                    "书本超过 ${WARN_BYTES / (1024 * 1024)}MB(实际 ${counted.bytes / (1024 * 1024)}MB)," +
+                        "超出产品设计边界(≤20MB 级),内存与耗时不保证",
+                )
+            }
             LoadedText(SingleChunkTextContent(out.toString()), result)
         }
     }
@@ -139,5 +148,26 @@ class TextLoader @Inject constructor(
 
         /** 初始容量:SAF 无总长可外推,取小值靠倍增(见类注释)。 */
         const val DEFAULT_CAPACITY = 1 shl 16
+
+        /** 产品边界告警线:≤20MB 级超长篇;32MB 起视为超界,仅日志不打断。 */
+        const val WARN_BYTES = 32L * 1024 * 1024
+    }
+}
+
+/** 只计数不缓冲的透传流(产品边界告警用)。 */
+private class CountingStream(private val inner: java.io.InputStream) : FilterInputStream(inner) {
+    var bytes: Long = 0
+        private set
+
+    override fun read(): Int {
+        val r = inner.read()
+        if (r >= 0) bytes++
+        return r
+    }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        val n = inner.read(b, off, len)
+        if (n > 0) bytes += n
+        return n
     }
 }
