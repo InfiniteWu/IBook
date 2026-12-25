@@ -421,7 +421,7 @@ fun ReaderScreen(
             onThemeMode = { viewModel.setThemeMode(it) },
             onBrightness = { viewModel.setBrightness(it) },
             onPaperTint = viewModel::setPaperTint,
-            onSmartFormat = viewModel::setSmartFormat,
+            onSmartFormat = viewModel::onSmartFormatToggled,
             onRestMinutes = viewModel::setRestMinutes,
             bookmarks = state.bookmarks,
             onDeleteBookmark = { viewModel.deleteBookmark(it) },

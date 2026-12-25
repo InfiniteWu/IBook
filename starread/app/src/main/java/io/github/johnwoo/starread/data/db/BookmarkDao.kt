@@ -23,4 +23,7 @@ interface BookmarkDao {
 
     @Query("DELETE FROM bookmarks WHERE id = :id")
     suspend fun deleteById(id: Long)
+
+    @Query("UPDATE bookmarks SET charOffset = :charOffset, percent = :percent WHERE id = :id")
+    suspend fun updateOffset(id: Long, charOffset: Long, percent: Float)
 }

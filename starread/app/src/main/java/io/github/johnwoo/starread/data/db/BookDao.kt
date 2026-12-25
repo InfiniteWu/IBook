@@ -67,4 +67,7 @@ interface BookDao {
 
     @Query("UPDATE books SET uriValid = :valid WHERE id = :id")
     suspend fun setUriValid(id: Long, valid: Boolean)
+
+    @Query("UPDATE books SET smartFormat = :enabled WHERE id = :id")
+    suspend fun setSmartFormat(id: Long, enabled: Boolean)
 }

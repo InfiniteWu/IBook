@@ -11,9 +11,12 @@ import io.github.johnwoo.starread.data.db.BookmarkDao
 import io.github.johnwoo.starread.data.db.TocDao
 import io.github.johnwoo.starread.data.epub.EpubParser
 import io.github.johnwoo.starread.data.entity.Bookmark
+import io.github.johnwoo.starread.data.entity.TocEntry
 import io.github.johnwoo.starread.data.settings.SettingsRepository
 import io.github.johnwoo.starread.data.settings.ThemeMode
+import io.github.johnwoo.starread.data.text.FormatOffsetMapper
 import io.github.johnwoo.starread.data.text.TextLoader
+import io.github.johnwoo.starread.data.text.TocGenerator
 import io.github.johnwoo.starread.data.text.uriStableName
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -55,6 +58,7 @@ class ReaderViewModel @Inject constructor(
     private val tocDao: TocDao,
     private val bookmarkDao: BookmarkDao,
     private val textLoader: TextLoader,
+    private val tocGenerator: TocGenerator,
     private val settingsRepository: SettingsRepository,
 ) : ViewModel() {
 
@@ -133,6 +137,85 @@ class ReaderViewModel @Inject constructor(
         viewModelScope.launch { settingsRepository.setSmartFormat(enabled) }
     }
 
+    /**
+     * 阅读页智能排版开关入口(M2:单书实时切换):
+     * 更新全局口径(影响后续导入)+ 立即对当前书生效。
+     */
+    fun onSmartFormatToggled(enabled: Boolean) {
+        setSmartFormat(enabled)
+        switchSmartFormat(enabled)
+    }
+
+    /** 书目定位列表(含虚拟"正文开头"章:无目录或首章不在 0 时,0 → 首章自成一篇)。 */
+    private fun buildChapters(entries: List<TocEntry>): List<ChapterPos> = buildList {
+        if (entries.isEmpty() || entries.first().charOffset > 0) {
+            add(ChapterPos("正文开头", 0))
+        }
+        entries.forEach { add(ChapterPos(it.title, it.charOffset, it.level)) }
+    }
+
+    /**
+     * 单书排版切换落地:重排文本 → 新生儿理坐标系目录 → 锚点法映射阅读位置与书签。
+     * 失败时恢复可交互状态并提示,不破坏原书籍数据。
+     */
+    private fun switchSmartFormat(enabled: Boolean) {
+        viewModelScope.launch {
+            val book = bookDao.getById(bookId) ?: return@launch
+            if (book.smartFormat == enabled) return@launch
+            val oldText = text
+            val oldLen = oldText.length
+            _state.update { it.copy(loading = true, error = null) }
+            try {
+                if (book.format == "epub") {
+                    // EPUB 不经排版管线,仅记录书目口径
+                    bookDao.setSmartFormat(bookId, enabled)
+                    _state.update { it.copy(loading = false) }
+                    return@launch
+                }
+                val newText = textLoader.load(android.net.Uri.parse(book.uri), enabled).text
+                val mapper = FormatOffsetMapper(oldText, newText)
+                val s = _state.value
+                val oldOffset = if (s.charsPerPage > 0 && s.textLength > 0) {
+                    (chapterStart(s.chapterIndex).toInt() + s.pageIndex * s.charsPerPage).coerceIn(0, oldLen)
+                } else {
+                    (s.percent * oldLen).toInt().coerceIn(0, oldLen)
+                }
+                // 目录:在新坐标系下整体重建
+                tocDao.clearForBook(bookId)
+                tocDao.insertAll(
+                    tocGenerator.generate(newText).mapIndexed { i, c ->
+                        TocEntry(bookId = bookId, title = c.title, charOffset = c.charOffset, ord = i)
+                    },
+                )
+                // 书签:锚点逐个找回,找不到按百分比兜底,并同步修正百分比
+                bookmarkDao.getForBook(bookId).forEach { bm ->
+                    val mapped = (mapper.mapOffset(bm.charOffset.toInt())
+                        ?: (bm.percent * newText.length).toInt()).coerceIn(0, newText.length)
+                    bookmarkDao.updateOffset(
+                        id = bm.id,
+                        charOffset = mapped.toLong(),
+                        percent = if (newText.isNotEmpty()) mapped.toFloat() / newText.length else 0f,
+                    )
+                }
+                bookDao.setSmartFormat(bookId, enabled)
+                text = newText
+                val chapterList = buildChapters(tocDao.getForBook(bookId))
+                positioning = ReaderPositioning(chapterList, newText.length)
+                val newOffset = (mapper.mapOffset(oldOffset)
+                    ?: if (oldLen > 0) (oldOffset.toDouble() / oldLen * newText.length).toInt() else 0
+                    ).coerceIn(0, newText.length)
+                _state.update {
+                    it.copy(loading = false, textLength = newText.length, chapters = chapterList)
+                }
+                jumpTo(newOffset)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _state.update { it.copy(loading = false, error = e.message ?: "切换排版失败") }
+            }
+        }
+    }
+
     fun setRestMinutes(minutes: Int) {
         viewModelScope.launch { settingsRepository.setRestMinutes(minutes) }
     }
@@ -194,13 +277,7 @@ class ReaderViewModel @Inject constructor(
                     textLoader.load(android.net.Uri.parse(book.uri), book.smartFormat).text
                 }
                 val entries = tocDao.getForBook(bookId)
-                // 虚拟"正文开头"章:无目录或首章不在 0 时,0 → 首章之间的内容自成一篇
-                val chapters = buildList {
-                    if (entries.isEmpty() || entries.first().charOffset > 0) {
-                        add(ChapterPos("正文开头", 0))
-                    }
-                    entries.forEach { add(ChapterPos(it.title, it.charOffset, it.level)) }
-                }
+                val chapters = buildChapters(entries)
                 positioning = ReaderPositioning(chapters, text.length)
                 _state.update {
                     it.copy(
