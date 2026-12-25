@@ -43,7 +43,7 @@ internal fun uriStableName(uri: String): String =
  * 不再有「整读 bytes + 全量解码 String + 归一化/排版副本」的峰值叠加。
  *
  * 容量 Strategy:SAF 流拿不到文件总长,无法外推预分配,靠 StringBuilder
- * 倍增增长(产品上限 20MB,增长拷贝总代价 ~40MB memcpy,可忽略)。
+ * 倍增增长(倍增拷贝总量 ≈2×终值;产品上限 20MB 下为 ~80MB memcpy,可忽略)。
  *
  * 字符偏移全链路以管线输出为准(TOC/进度/分页/书签共用同一坐标系)。
  *
@@ -146,7 +146,7 @@ class TextLoader @Inject constructor(
         /** 编码探测前缀:检测器只用 64KB,取 128KB 富余。 */
         const val PROBE_BYTES = 128 * 1024
 
-        /** 初始容量:SAF 无总长可外推,取小值靠倍增(见类注释)。 */
+        /** 初始容量:SAF 无总长可外推,取小值靠倍增(见类注释;倍增拷贝总量 ≈2×终值)。 */
         const val DEFAULT_CAPACITY = 1 shl 16
 
         /** 产品边界告警线:≤20MB 级超长篇;32MB 起视为超界,仅日志不打断。 */
