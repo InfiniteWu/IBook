@@ -283,7 +283,16 @@ class ReaderViewModel @Inject constructor(
 
     private companion object {
         /** 参与全文测量规划的章长度上限;超限退回等宽估算,防超长章主线程卡顿。 */
-        const val MAX_MEASURED_CHARS = 50_000
+        /**
+         * 全文测量的章节长度上限。
+         *
+         * 2026-12-25 Note 8 事故:62,938 字的无章节 TXT 落入等宽回退,
+         * 该路径假设「每行塞满全角字符」,无视段落行尾浪费与避头禁则
+         * (「」？,。会把整行挤短),实际行数超预算 → 页底截断。
+         * 测量路径(逐页真实排版)代价 ~1ms/页,25 万字 ~400 页一次性
+         * 尚可接受;等宽回退只留给真正的怪物文件。
+         */
+        const val MAX_MEASURED_CHARS = 250_000
     }
 
     private val _state = MutableStateFlow(ReaderUiState())
@@ -359,6 +368,13 @@ class ReaderViewModel @Inject constructor(
     fun setPageMetrics(metrics: PageMetrics) {
         if (metrics == this.metrics) return
         val s = _state.value
+        android.util.Log.d(
+            "StarRead",
+            "setPageMetrics: h ${this.metrics?.heightPx} -> ${metrics.heightPx} " +
+                "(w ${this.metrics?.widthPx} -> ${metrics.widthPx}) " +
+                "font ${this.metrics?.fontSizeSp} -> ${metrics.fontSizeSp} " +
+                "at chapter=${s.chapterIndex} page=${s.pageIndex}",
+        )
         val anchor = pendingJumpOffset
             ?: plans[s.chapterIndex]?.starts?.getOrNull(s.pageIndex)
         this.metrics = metrics
@@ -412,12 +428,14 @@ class ReaderViewModel @Inject constructor(
         val len = (end - start).coerceAtLeast(0)
         val m = metrics
         val meas = measurer
+        val path: String
         val starts: IntArray = when {
-            len == 0 -> intArrayOf(start)
-            m == null || meas == null -> intArrayOf(start) // 参数未就绪:占位单页,就绪后会重算
+            len == 0 -> { path = "empty"; intArrayOf(start) }
+            m == null || meas == null -> { path = "pending"; intArrayOf(start) } // 参数未就绪:占位单页,就绪后会重算
             // 超长章(伪一章)不做全文测量:退回等宽估算,避免主线程长卡顿
-            len > MAX_MEASURED_CHARS -> uniformStarts(start, len, m)
+            len > MAX_MEASURED_CHARS -> { path = "uniform"; uniformStarts(start, len, m) }
             else -> {
+                path = "measured"
                 val rel = io.github.johnwoo.starread.pagination.PagePlanner.planChapter(
                     text.subSequence(start, end).toString(),
                     m.widthPx,
@@ -433,15 +451,26 @@ class ReaderViewModel @Inject constructor(
                 IntArray(rel.size) { start + rel[it] }
             }
         }
+        android.util.Log.d(
+            "StarRead",
+            "plan ch=$chapterIndex path=$path len=$len budget=${m?.widthPx}x${m?.heightPx} " +
+                "-> pages=${starts.size}",
+        )
         val plan = PlannedChapter(starts.size, starts)
         plans[chapterIndex] = plan
         return plan
     }
 
-    /** 等宽回退:charsPerLine × linesPerPage(与旧 ReaderScreen 公式一致)。 */
+    /**
+     * 等宽回退:charsPerLine × linesPerPage(与旧 ReaderScreen 公式一致)。
+     *
+     * 已知的不精确(故只作怪物文件的兜底,常规书一律走测量路径):
+     * 段落换行与避头禁则会让实际行数多于估算,页可能溢出。乘 0.95
+     * 行尾浪费裕量降低概率(非保证);页底宁可略空不可切字。
+     */
     private fun uniformStarts(start: Int, len: Int, m: PageMetrics): IntArray {
         val charsPerLine = (m.widthPx / m.fontSizePx).toInt().coerceAtLeast(1)
-        val charsPerPage = charsPerLine * m.linesPerPage
+        val charsPerPage = (charsPerLine * m.linesPerPage * 0.95f).toInt().coerceAtLeast(1)
         val pages = (len + charsPerPage - 1) / charsPerPage
         return IntArray(pages) { start + it * charsPerPage }
     }

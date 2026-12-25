@@ -247,12 +247,16 @@ fun ReaderScreen(
     ) {
         // 版式度量:px + 字号/行距注入 VM,由真实测量引擎生成分页断点
         val density = LocalDensity.current
-        // 悬浮顶栏/底栏实测高度(px)。工具栏隐藏时保留上次实测值(不改预留),
-        // 翻页计划稳定;首帧未测出前为 0,正文按全高排,测量到达后立即重排。
+        // 悬浮顶栏/底栏实测高度(px)。预留**仅在工具栏可见期间生效**:
+        // 隐藏即全额归还正文——旧实现隐藏后仍保留实测预留,导致正文上下
+        // 挂两条隐形预留带(2026-12-25 Note 8「底部空白高度≈菜单高度」bug)。
+        // 可见性切换会触发重排,以当前页起点为锚(VM setPageMetrics 保证)。
         var topBarPx by remember { mutableIntStateOf(0) }
         var bottomBarPx by remember { mutableIntStateOf(0) }
+        val reserveTopPx = if (chromeVisible) topBarPx else 0
+        val reserveBottomPx = if (chromeVisible) bottomBarPx else 0
         val usableWidthPx = with(density) { (maxWidth - (H_PADDING_DP * 2).dp).toPx() }
-        val usableHeightPx = with(density) { maxHeight.toPx() } - topBarPx - bottomBarPx
+        val usableHeightPx = with(density) { maxHeight.toPx() } - reserveTopPx - reserveBottomPx
         val pageMetrics = remember(usableWidthPx, usableHeightPx, settings, density.fontScale) {
             PageMetrics(
                 widthPx = usableWidthPx,
@@ -370,8 +374,8 @@ fun ReaderScreen(
                             .padding(
                                 start = H_PADDING_DP.dp,
                                 end = H_PADDING_DP.dp,
-                                top = with(density) { topBarPx.toDp() },
-                                bottom = with(density) { bottomBarPx.toDp() },
+                                top = with(density) { reserveTopPx.toDp() },
+                                bottom = with(density) { reserveBottomPx.toDp() },
                             ),
                     ) {
                         for (seg in viewModel.segmentsFor(state, page)) {

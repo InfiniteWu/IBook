@@ -51,11 +51,9 @@ class ComposeTextMeasurer(
             style = ts,
             constraints = constraints,
         )
-        // 取最后一个「行底 ≤ 预算」的行;首行都放不下时也要第 0 行行尾,保证推进
-        var cut = 0
-        for (i in 0 until layout.lineCount) {
-            if (layout.getLineBottom(i) <= heightBudgetPx) cut = i else break
-        }
+        // 断行判据收口在 PageCut(带底部安全边距,防零容差压线切字);
+        // 首行都放不下时返回 0,配合 PagePlanner 的前推防御保证不死循环
+        val cut = PageCut.lastFittingLine(layout.lineCount, layout::getLineBottom, heightBudgetPx)
         var end = fromChar + layout.getLineEnd(cut)
         // 断点若落在换行符上则跳过,避免下页顶部多一个空行
         while (end < text.length && (text[end] == '\n' || text[end] == '\r')) end++
