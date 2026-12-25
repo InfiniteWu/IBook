@@ -29,7 +29,7 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.IconButton
+
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
@@ -247,16 +247,16 @@ fun ReaderScreen(
     ) {
         // 版式度量:px + 字号/行距注入 VM,由真实测量引擎生成分页断点
         val density = LocalDensity.current
-        // 悬浮顶栏/底栏实测高度(px)。预留**仅在工具栏可见期间生效**:
-        // 隐藏即全额归还正文——旧实现隐藏后仍保留实测预留,导致正文上下
-        // 挂两条隐形预留带(2026-12-25 Note 8「底部空白高度≈菜单高度」bug)。
+        // 悬浮底栏实测高度(px)。预留**仅在工具栏可见期间生效**:
+        // 隐藏即全额归还正文——旧实现隐藏后仍保留实测预留,导致正文底部
+        // 挂隐形预留带(2026-12-25 Note 8「底部空白高度≈菜单高度」bug)。
+        // (原顶栏「←+书名+百分比」为初版之前的遗留版式,已按产品决定移除;
+        //  退出阅读由系统返回键承担,同样走 exitReader 弹时长汇总。)
         // 可见性切换会触发重排,以当前页起点为锚(VM setPageMetrics 保证)。
-        var topBarPx by remember { mutableIntStateOf(0) }
         var bottomBarPx by remember { mutableIntStateOf(0) }
-        val reserveTopPx = if (chromeVisible) topBarPx else 0
         val reserveBottomPx = if (chromeVisible) bottomBarPx else 0
         val usableWidthPx = with(density) { (maxWidth - (H_PADDING_DP * 2).dp).toPx() }
-        val usableHeightPx = with(density) { maxHeight.toPx() } - reserveTopPx - reserveBottomPx
+        val usableHeightPx = with(density) { maxHeight.toPx() } - reserveBottomPx
         val pageMetrics = remember(usableWidthPx, usableHeightPx, settings, density.fontScale) {
             PageMetrics(
                 widthPx = usableWidthPx,
@@ -285,33 +285,6 @@ fun ReaderScreen(
         }
 
         Box(Modifier.fillMaxSize()) {
-            // 顶栏:overlay 悬浮层(不参与布局);高度实测回填 topBarPx 作为正文预留
-            AnimatedVisibility(
-                visible = chromeVisible,
-                modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth(),
-                enter = fadeIn(),
-                exit = fadeOut(),
-            ) {
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 4.dp)
-                        .onGloballyPositioned { topBarPx = it.size.height },
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    IconButton(onClick = exitReader) { Text("←", style = MaterialTheme.typography.titleLarge, color = paperFg) }
-                    Text(
-                        state.title,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = paperFg,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Text("${(state.percent * 100).toInt()}%", style = MaterialTheme.typography.labelLarge, color = paperFg)
-                }
-            }
-
             Box(
                 Modifier
                     .fillMaxSize()
@@ -374,7 +347,6 @@ fun ReaderScreen(
                             .padding(
                                 start = H_PADDING_DP.dp,
                                 end = H_PADDING_DP.dp,
-                                top = with(density) { reserveTopPx.toDp() },
                                 bottom = with(density) { reserveBottomPx.toDp() },
                             ),
                     ) {
