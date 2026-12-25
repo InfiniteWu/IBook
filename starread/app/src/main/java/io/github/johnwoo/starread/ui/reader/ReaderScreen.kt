@@ -45,7 +45,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -72,9 +71,10 @@ import androidx.compose.ui.text.rememberTextMeasurer
 
 private const val H_PADDING_DP = 24f
 
-// 顶栏/底栏为 overlay 悬浮层,不参与布局;其高度在运行时实测(见 ReaderScreen 的
-// onGloballyPositioned),不做任何写死的 dp 预留——设备密度、系统字体缩放、
-// 栏内容变化都会被自动适配。工具栏隐藏时保留其预留,翻页计划不随显隐漂移。
+// 底栏为纯 overlay 悬浮层:不参与布局、不影响分页预算。工具栏召唤/隐藏
+// 时正文零重排、零重分页(2026-12-25 Note 8 卡顿实测:任何「显隐联动预留」
+// 都会触发全章重排 ~1s,产生两段式遮罩)。代价:栏显示期间盖住正文底部
+// 约两行;栏自带纸色底避免透出后文显脏。
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -247,16 +247,9 @@ fun ReaderScreen(
     ) {
         // 版式度量:px + 字号/行距注入 VM,由真实测量引擎生成分页断点
         val density = LocalDensity.current
-        // 悬浮底栏实测高度(px)。预留**仅在工具栏可见期间生效**:
-        // 隐藏即全额归还正文——旧实现隐藏后仍保留实测预留,导致正文底部
-        // 挂隐形预留带(2026-12-25 Note 8「底部空白高度≈菜单高度」bug)。
-        // (原顶栏「←+书名+百分比」为初版之前的遗留版式,已按产品决定移除;
-        //  退出阅读由系统返回键承担,同样走 exitReader 弹时长汇总。)
-        // 可见性切换会触发重排,以当前页起点为锚(VM setPageMetrics 保证)。
-        var bottomBarPx by remember { mutableIntStateOf(0) }
-        val reserveBottomPx = if (chromeVisible) bottomBarPx else 0
+        // 正文预算恒为全高:底栏纯 overlay 不占预算(见文件头注释)。
         val usableWidthPx = with(density) { (maxWidth - (H_PADDING_DP * 2).dp).toPx() }
-        val usableHeightPx = with(density) { maxHeight.toPx() } - reserveBottomPx
+        val usableHeightPx = with(density) { maxHeight.toPx() }
         val pageMetrics = remember(usableWidthPx, usableHeightPx, settings, density.fontScale) {
             PageMetrics(
                 widthPx = usableWidthPx,
@@ -347,7 +340,6 @@ fun ReaderScreen(
                             .padding(
                                 start = H_PADDING_DP.dp,
                                 end = H_PADDING_DP.dp,
-                                bottom = with(density) { reserveBottomPx.toDp() },
                             ),
                     ) {
                         for (seg in viewModel.segmentsFor(state, page)) {
@@ -375,14 +367,19 @@ fun ReaderScreen(
                 }
             }
 
-            // 底栏:overlay 悬浮层;高度实测回填 bottomBarPx 作为正文预留
+            // 底栏:纯 overlay。不回填高度、不参与正文预留——显隐不触发
+            // 重排/重分页;纸色底(与正文底色同源)避免透出后文显脏。
             AnimatedVisibility(
                 visible = chromeVisible,
                 modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth(),
                 enter = fadeIn(),
                 exit = fadeOut(),
             ) {
-                Box(Modifier.onGloballyPositioned { bottomBarPx = it.size.height }) {
+                Box(
+                    Modifier.background(
+                        (paperBg ?: MaterialTheme.colorScheme.background).copy(alpha = 0.96f),
+                    ),
+                ) {
                     BottomControls(
                         percent = state.percent,
                         chapterTitle = state.chapters.getOrNull(state.chapterIndex)?.title ?: "",
