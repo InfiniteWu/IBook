@@ -4,9 +4,10 @@
     <!-- 唯一权限:局域网传书(M4 可选功能)。承诺:零外联、零采集、零上报。 -->
     <uses-permission android:name="android.permission.INTERNET" />
 
+    <!-- 关闭系统自动备份:数据库记录的是本机 SAF 授权,恢复到新设备即全部失效;书架数据走应用内手动备份/恢复。 -->
     <application
         android:name=".StarReadApp"
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:enableOnBackInvokedCallback="true"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"

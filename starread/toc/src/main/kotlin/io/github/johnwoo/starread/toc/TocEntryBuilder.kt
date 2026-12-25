@@ -35,9 +35,9 @@ class TocEntryBuilder(private val matcher: ChapterMatcher = ChapterMatcher()) {
             charOffset - entries.last().charOffset < line.length * 2L
         ) return
 
-        // 卷级标题(…卷):章号在每一卷内重新计数,单调性护栏随之重置,
+        // 卷级标题(…卷/部/册):章号在每一卷内重新计数,单调性护栏随之重置,
         // 避免第二卷的「第一章」被上一卷的「第三十章」误判为乱序而丢弃。
-        if (m.quantifier == "卷") {
+        if (m.quantifier.length == 1 && m.quantifier[0] in ChapterMatcher.VOLUME_QUANTIFIERS) {
             lastNumber = null
         } else {
             val number = parseChineseOrArabic(m.numberToken)

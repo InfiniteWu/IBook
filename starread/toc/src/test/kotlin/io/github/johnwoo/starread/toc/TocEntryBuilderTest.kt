@@ -79,6 +79,24 @@ class TocEntryBuilderTest {
     }
 
     @Test
+    fun `volume-level reset covers 部 and 册 for multi-volume sets`() {
+        // 实体书套装:卷/部/册都是卷级标题,章号在其内重新计数,
+        // 单调性护栏随卷级标题重置(与"卷"同一语义)。
+        val builder = TocEntryBuilder()
+        builder.feed("第一部 启程", 0)
+        builder.feed("第五章 夜行", 10)
+        builder.feed("第十一章 逆风", 20)
+        builder.feed("第二部 归来", 30)
+        builder.feed("第二章 灯火", 40)
+        builder.feed("第三册 远行", 50)
+        builder.feed("第一章 新生", 60)
+        assertEquals(
+            listOf("第一部 启程", "第五章 夜行", "第十一章 逆风", "第二部 归来", "第二章 灯火", "第三册 远行", "第一章 新生"),
+            builder.entries.map { it.title },
+        )
+    }
+
+    @Test
     fun `chinese numerals parse to values`() {
         // 回归:ChineseNumber.parse 曾因 return@let 后落入 return null 而对一切输入返回 null,
         // 导致中文数字章的单调性护栏整体失效。

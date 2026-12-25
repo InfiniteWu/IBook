@@ -4,7 +4,7 @@ package io.github.johnwoo.starread.toc
  * 章节标题识别器 —— 「星阅」智能目录的核心规则。
  *
  * 设计契约(见 docs/TOC_ALGORITHM.md 语义版):
- * - **整行锚定**:仅当整行符合「第 + 数字串 + 量词(章/节/卷/回/集) + 可选章名」才算命中,
+ * - **整行锚定**:仅当整行符合「第 + 数字串 + 量词(章/节/卷/回/集/部/册) + 可选章名」才算命中,
  *   正文中间偶然出现的"第X章"不误报;
  * - 数字串兼容:阿拉伯数字、全角数字、中文数字(小写与大写壹贰叁…)、旧式「○」、数位词(百佰千仟);
  * - "第"前允许少量排版杂质(≤ [prefixLimit] 个字符);
@@ -26,7 +26,7 @@ class ChapterMatcher(
         val title: String,
         /** 捕获的章号 token(如 "一二"、"007")。 */
         val numberToken: String,
-        /** 量词(章/节/卷/回/集);扩展模式命中时为空串。用于多卷本章号重置判定。 */
+        /** 量词(章/节/卷/回/集/部/册);扩展模式命中时为空串。用于多卷本章号重置判定。 */
         val quantifier: String = "",
         /** 量词后的章名(可空字符串)。 */
         val chapterName: String,
@@ -69,7 +69,13 @@ class ChapterMatcher(
         Regex("^(.{0,$prefixLimit}第[\\s]*([${ChapterDigits.CHARS}]+)[\\s]*($QUANTIFIER)(.*))$")
     }
 
-    private companion object {
-        const val QUANTIFIER = "[章节卷回集]"
+    companion object {
+        /**
+         * 卷级量词:命中它们的标题视为"新卷开启",章号在其内重新计数、
+         * 单调性护栏随之重置(实体书套装的 卷/部/册 均适用)。
+         */
+        val VOLUME_QUANTIFIERS: Set<Char> = setOf('卷', '部', '册')
+
+        private const val QUANTIFIER = "[章节卷回集部册]"
     }
 }

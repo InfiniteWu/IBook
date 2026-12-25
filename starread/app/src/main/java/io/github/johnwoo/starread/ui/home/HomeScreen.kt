@@ -338,7 +338,7 @@ fun HomeScreen(
                 Text("局域网传书", style = MaterialTheme.typography.titleMedium)
                 Text(
                     "零外联:仅开启期间在局域网内监听,同 WiFi 的设备用浏览器访问即可传书;" +
-                        "关闭面板不影响服务,退出应用即停。",
+                        "关闭面板不影响服务,退出应用即停。公共 Wi-Fi 环境风险较高,用完请及时停止服务。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

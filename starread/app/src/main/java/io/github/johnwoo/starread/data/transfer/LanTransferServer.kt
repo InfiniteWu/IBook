@@ -19,7 +19,7 @@ import java.util.concurrent.Executors
  * - 其余路径一律 404。
  *
  * 防护:随机 token 鉴权(常量时间比较)、请求行/请求头数量上限、上传大小上限、
- * 去重落盘原子占位(并发上传不互相覆盖)。
+ * 有界 worker 线程池、去重落盘原子占位(并发上传不互相覆盖)。
  *
  * 仅在 [start] 后运行;[stop]、页面销毁或进程被杀即停。
  * 不申请任何额外权限(仅复用 Manifest 已声明的 INTERNET)。
@@ -56,7 +56,7 @@ class LanTransferServer(
             throw IllegalStateException("端口绑定失败:${e.message}", e)
         }
         serverSocket = ss
-        val exec = Executors.newCachedThreadPool { r ->
+        val exec = Executors.newFixedThreadPool(MAX_WORKER_THREADS) { r ->
             Thread(r, "lan-transfer").apply { isDaemon = true }
         }
         pool = exec
@@ -221,6 +221,9 @@ class LanTransferServer(
     companion object {
         const val MAX_UPLOAD_BYTES = 128L * 1024 * 1024
         private const val SOCKET_TIMEOUT_MS = 120_000
+
+        /** worker 线程上限:连接洪泛不再无限膨胀线程;超出的连接在任务队列排队,由 soTimeout 自然释放。 */
+        private const val MAX_WORKER_THREADS = 6
 
         /** 单行(请求行/请求头)长度上限:防超长行打爆内存。 */
         private const val MAX_REQUEST_LINE_CHARS = 8 * 1024
