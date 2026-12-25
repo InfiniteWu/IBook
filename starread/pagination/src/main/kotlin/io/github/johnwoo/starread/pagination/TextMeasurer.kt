@@ -19,11 +19,16 @@ interface TextMeasurer {
     fun lineHeight(style: Style): Float
 
     /**
-     * 在给定宽度与样式下,[text] 从 [fromChar] 起能排进 [maxLines] 行时的结束字符偏移
-     * (不含换行符本身的语义:返回"下一行起始字符"的偏移,便于直接续排)。
-     * 实现必须保守:宁可少排一行,不可越界。
+     * 在给定宽度与样式下,[text] 从 [fromChar] 起排进 [heightBudgetPx] 高度预算内的
+     * 结束字符偏移(返回"下一行起始字符"的偏移,便于直接续排;不含换行符本身)。
+     *
+     * 高度口径由排版引擎负责:行高、字体自然高度、首尾 padding 全部体现在
+     * 引擎产出的行底位置里,调用方不再用「行数 × 配置行高」折算——那是
+     * 此前截断 bug 的根源(预算口径与渲染口径不一致)。
+     *
+     * 实现必须保证推进:预算不足一行时至少返回第 0 行行尾。
      */
-    fun endOffsetForLines(text: String, fromChar: Int, widthPx: Float, maxLines: Int, style: Style): Int
+    fun endOffsetForPage(text: String, fromChar: Int, widthPx: Float, heightBudgetPx: Float, style: Style): Int
 
     /** 全文总行数估算(进度/百分比用,允许近似)。 */
     fun estimateLineCount(text: String, widthPx: Float, style: Style): Int

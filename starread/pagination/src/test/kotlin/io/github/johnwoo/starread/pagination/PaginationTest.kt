@@ -89,16 +89,23 @@ class FakeTextMeasurerTest {
     private val style = TextMeasurer.Style(fontSizeSp = 16f)
 
     @Test
-    fun `end offset respects width and lines`() {
+    fun `end offset respects width and height budget`() {
         val text = "a".repeat(1000)
-        // 宽度 100px / 10px每字 = 10 字一行;3 行 → 30 字
-        assertEquals(30, measurer.endOffsetForLines(text, 0, 100f, 3, style))
+        // 宽 100px / 10px每字 = 10 字一行;行高 16 × 1.4 = 22.4;预算 67.2 = 3 行 → 30 字
+        assertEquals(30, measurer.endOffsetForPage(text, 0, 100f, 67.2f, style))
     }
 
     @Test
     fun `end offset clamps to text length`() {
         val text = "abc"
-        assertEquals(3, measurer.endOffsetForLines(text, 0, 100f, 10, style))
+        assertEquals(3, measurer.endOffsetForPage(text, 0, 100f, 224f, style))
+    }
+
+    @Test
+    fun `budget below one line still advances one line`() {
+        val text = "a".repeat(100)
+        // 预算 5px < 行高 22.4 → 契约:至少给一行(10 字),保证推进不死循环
+        assertEquals(10, measurer.endOffsetForPage(text, 0, 100f, 5f, style))
     }
 
     @Test

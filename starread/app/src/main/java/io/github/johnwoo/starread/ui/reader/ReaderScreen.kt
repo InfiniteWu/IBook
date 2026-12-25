@@ -45,6 +45,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -55,6 +56,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.ui.text.font.FontWeight
@@ -69,7 +71,10 @@ import io.github.johnwoo.starread.data.settings.ThemeMode
 import androidx.compose.ui.text.rememberTextMeasurer
 
 private const val H_PADDING_DP = 24f
-private const val BOTTOM_BAR_DP = 96f
+
+// 顶栏/底栏为 overlay 悬浮层,不参与布局;其高度在运行时实测(见 ReaderScreen 的
+// onGloballyPositioned),不做任何写死的 dp 预留——设备密度、系统字体缩放、
+// 栏内容变化都会被自动适配。工具栏隐藏时保留其预留,翻页计划不随显隐漂移。
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -240,16 +245,22 @@ fun ReaderScreen(
             .then(paperBg?.let { Modifier.background(it) } ?: Modifier)
             .safeDrawingPadding(),
     ) {
-        // 版式度量:px + 字号/行距/fontScale 注入 VM,由真实测量引擎生成分页断点
+        // 版式度量:px + 字号/行距注入 VM,由真实测量引擎生成分页断点
         val density = LocalDensity.current
+        // 悬浮顶栏/底栏实测高度(px)。工具栏隐藏时保留上次实测值(不改预留),
+        // 翻页计划稳定;首帧未测出前为 0,正文按全高排,测量到达后立即重排。
+        var topBarPx by remember { mutableIntStateOf(0) }
+        var bottomBarPx by remember { mutableIntStateOf(0) }
         val usableWidthPx = with(density) { (maxWidth - (H_PADDING_DP * 2).dp).toPx() }
-        val usableHeightPx = with(density) { (maxHeight - (BOTTOM_BAR_DP).dp).toPx() }
-        val pageMetrics = remember(usableWidthPx, usableHeightPx, settings) {
+        val usableHeightPx = with(density) { maxHeight.toPx() } - topBarPx - bottomBarPx
+        val pageMetrics = remember(usableWidthPx, usableHeightPx, settings, density.fontScale) {
             PageMetrics(
                 widthPx = usableWidthPx,
                 heightPx = usableHeightPx,
+                // sp→px 由 Density 换算(自动含系统 fontScale)
+                fontSizePx = with(density) { settings.fontSizeSp.sp.toPx() },
+                lineHeightPx = with(density) { (settings.fontSizeSp * settings.lineHeight).sp.toPx() },
                 fontSizeSp = settings.fontSizeSp.toFloat(),
-                fontScale = density.fontScale,
                 lineHeightMultiplier = settings.lineHeight,
             )
         }
@@ -269,15 +280,19 @@ fun ReaderScreen(
             return@BoxWithConstraints
         }
 
-        Column(Modifier.fillMaxSize()) {
-            // 顶部:返回 + 书名 + 百分比(随 chromeVisible 淡入淡出)
+        Box(Modifier.fillMaxSize()) {
+            // 顶栏:overlay 悬浮层(不参与布局);高度实测回填 topBarPx 作为正文预留
             AnimatedVisibility(
                 visible = chromeVisible,
+                modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth(),
                 enter = fadeIn(),
                 exit = fadeOut(),
             ) {
                 Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp)
+                        .onGloballyPositioned { topBarPx = it.size.height },
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     IconButton(onClick = exitReader) { Text("←", style = MaterialTheme.typography.titleLarge, color = paperFg) }
@@ -295,7 +310,7 @@ fun ReaderScreen(
 
             Box(
                 Modifier
-                    .weight(1f)
+                    .fillMaxSize()
                     // 被动监听手势(不消费事件,pager 滑动不受影响):
                     // ① 按下未拖动抬起 = 切换工具栏显隐(边缘 20% 不响应)
                     // ② 横向大距离滑动到章边界 = 上一章/下一章
@@ -352,7 +367,12 @@ fun ReaderScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(horizontal = H_PADDING_DP.dp, vertical = 8.dp),
+                            .padding(
+                                start = H_PADDING_DP.dp,
+                                end = H_PADDING_DP.dp,
+                                top = with(density) { topBarPx.toDp() },
+                                bottom = with(density) { bottomBarPx.toDp() },
+                            ),
                     ) {
                         for (seg in viewModel.segmentsFor(state, page)) {
                             if (seg.isImage) {
@@ -360,8 +380,10 @@ fun ReaderScreen(
                             } else {
                                 Text(
                                     text = seg.content,
-                                    fontSize = settings.fontSizeSp.sp,
-                                    lineHeight = (settings.fontSizeSp * settings.lineHeight).sp,
+                                    style = ReaderTextStyle.body(
+                                        settings.fontSizeSp.toFloat(),
+                                        settings.lineHeight,
+                                    ),
                                     color = paperFg,
                                 )
                             }
@@ -377,20 +399,24 @@ fun ReaderScreen(
                 }
             }
 
+            // 底栏:overlay 悬浮层;高度实测回填 bottomBarPx 作为正文预留
             AnimatedVisibility(
                 visible = chromeVisible,
+                modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth(),
                 enter = fadeIn(),
                 exit = fadeOut(),
             ) {
-                BottomControls(
-                    percent = state.percent,
-                    chapterTitle = state.chapters.getOrNull(state.chapterIndex)?.title ?: "",
-                    sessionText = "本次 ${io.github.johnwoo.starread.ui.formatSessionDuration(sessionSeconds)}",
-                    onOpenToc = { sheet = ReaderSheet.TOC },
-                    onOpenSearch = { sheet = ReaderSheet.SEARCH },
-                    onBookmark = { viewModel.addBookmark() },
-                    onOpenSettings = { sheet = ReaderSheet.SETTINGS },
-                )
+                Box(Modifier.onGloballyPositioned { bottomBarPx = it.size.height }) {
+                    BottomControls(
+                        percent = state.percent,
+                        chapterTitle = state.chapters.getOrNull(state.chapterIndex)?.title ?: "",
+                        sessionText = "本次 ${io.github.johnwoo.starread.ui.formatSessionDuration(sessionSeconds)}",
+                        onOpenToc = { sheet = ReaderSheet.TOC },
+                        onOpenSearch = { sheet = ReaderSheet.SEARCH },
+                        onBookmark = { viewModel.addBookmark() },
+                        onOpenSettings = { sheet = ReaderSheet.SETTINGS },
+                    )
+                }
             }
         }
     }

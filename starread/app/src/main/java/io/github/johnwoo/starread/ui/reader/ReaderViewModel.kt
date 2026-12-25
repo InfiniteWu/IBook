@@ -57,14 +57,15 @@ data class ReaderUiState(
 data class PageMetrics(
     val widthPx: Float,
     val heightPx: Float,
+    /** 单字实际像素宽(已含 fontScale,UI 侧经 Density 换算)。等宽回退用。 */
+    val fontSizePx: Float,
+    /** 单行实际像素高(fontSize × lineHeight × fontScale)。行数预算 = heightPx / lineHeightPx。 */
+    val lineHeightPx: Float,
     val fontSizeSp: Float,
-    val fontScale: Float,
     val lineHeightMultiplier: Float,
 ) {
-    val fontSizePx: Float get() = fontSizeSp * fontScale
-
-    /** 每页行数:整除截断,至少 2 行(与旧等宽估算一致的下限)。 */
-    val linesPerPage: Int get() = (heightPx / (fontSizePx * lineHeightMultiplier)).toInt().coerceAtLeast(2)
+    /** 每页行数:整除截断(天然留 <1 行余量),至少 2 行。 */
+    val linesPerPage: Int get() = (heightPx / lineHeightPx).toInt().coerceAtLeast(2)
 }
 
 @HiltViewModel
@@ -418,7 +419,9 @@ class ReaderViewModel @Inject constructor(
                 val rel = io.github.johnwoo.starread.pagination.PagePlanner.planChapter(
                     text.substring(start, end),
                     m.widthPx,
-                    m.linesPerPage,
+                    // 高度预算(px):行高/字体自然高度/首尾 padding 全由排版引擎裁决,
+                    // 与渲染容器可用高度同口径,不再有「行数 × 配置行高」折算
+                    m.heightPx,
                     io.github.johnwoo.starread.pagination.TextMeasurer.Style(
                         fontSizeSp = m.fontSizeSp,
                         lineHeightMultiplier = m.lineHeightMultiplier,

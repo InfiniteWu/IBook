@@ -13,3 +13,5 @@ local.properties
 
 # 本地规划文档（不推送）
 docs/
+*.apk
+*.zip
