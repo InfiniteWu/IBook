@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -45,6 +46,7 @@ class SettingsRepository @Inject constructor(
         val PAPER_TINT = intPreferencesKey("paper_tint")
         val SMART_FORMAT = booleanPreferencesKey("smart_format")
         val REST_MINUTES = intPreferencesKey("rest_minutes")
+        val LIBRARY_DIR = stringPreferencesKey("library_dir_uri")
     }
 
     val settings: Flow<AppSettings> = context.settingsDataStore.data.map { p ->
@@ -87,5 +89,14 @@ class SettingsRepository @Inject constructor(
 
     suspend fun setRestMinutes(minutes: Int) {
         context.settingsDataStore.edit { it[Keys.REST_MINUTES] = minutes.coerceIn(0, 120) }
+    }
+
+    /** 书库目录(tree URI 字符串);null = 未设置。 */
+    val libraryDir: Flow<String?> = context.settingsDataStore.data.map { it[Keys.LIBRARY_DIR] }
+
+    suspend fun setLibraryDir(uri: String?) {
+        context.settingsDataStore.edit { p ->
+            if (uri == null) p.remove(Keys.LIBRARY_DIR) else p[Keys.LIBRARY_DIR] = uri
+        }
     }
 }

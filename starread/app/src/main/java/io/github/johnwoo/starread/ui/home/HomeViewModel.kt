@@ -20,16 +20,19 @@ import io.github.johnwoo.starread.data.transfer.LanTransferServer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.CancellationException
+import kotlin.coroutines.coroutineContext
 import javax.inject.Inject
 
 enum class SortMode { RECENT, ADDED, TITLE }
@@ -64,6 +67,11 @@ class HomeViewModel @Inject constructor(
 
     /** 导入进度描述(null = 空闲)。 */
     private val _importStatus = MutableStateFlow<String?>(null)
+    /** 书库扫描进行中(驱动 UI 显示取消按钮)。 */
+    private val _scanRunning = MutableStateFlow(false)
+    val scanRunning: StateFlow<Boolean> = _scanRunning.asStateFlow()
+    /** 书库扫描任务;非空且 active = 扫描进行中(可取消)。 */
+    private var scanJob: kotlinx.coroutines.Job? = null
     val importStatus: StateFlow<String?> = _importStatus.asStateFlow()
 
     private val _importError = MutableStateFlow<String?>(null)
@@ -198,6 +206,12 @@ class HomeViewModel @Inject constructor(
 
     fun exitSelection() {
         _selectedIds.value = emptySet()
+    }
+
+    /** 全选/取消全选(口径 = 当前列表显示的全部书)。 */
+    fun toggleSelectAll() {
+        val all = books.value.map { it.id }.toSet()
+        _selectedIds.value = if (_selectedIds.value == all) emptySet() else all
     }
 
     fun rename(id: Long, newTitle: String) {
@@ -393,10 +407,10 @@ class HomeViewModel @Inject constructor(
     }
 
     /**
-     * 智能导入:扫描选定文件夹(递归,深度≤6、最多 500 个候选),
-     * 把书架上还没有的 TXT/EPUB 逐本入库;已存在的按 URI 跳过。
+     * 设置书库目录:仅记忆 URI(持久授权),不触发扫描。
+     * 用户可随后随意增删书库内书籍,再主动点「扫描书库」增量入库。
      */
-    fun scanFolder(treeUri: Uri) {
+    fun setLibraryFolder(treeUri: Uri) {
         viewModelScope.launch {
             runCatching {
                 context.contentResolver.takePersistableUriPermission(
@@ -404,36 +418,71 @@ class HomeViewModel @Inject constructor(
                     Intent.FLAG_GRANT_READ_URI_PERMISSION,
                 )
             }
-            _importError.value = null
-            _importStatus.value = "扫描文件夹…"
-            // DocumentFile 树遍历是同步阻塞 IO,必须离开主线程
-            val candidates = withContext(Dispatchers.IO) {
-                runCatching { collectBookFiles(treeUri) }.getOrDefault(emptyList())
-            }
-            val existing = bookDao.getAll().map { Uri.parse(it.uri).toDedupKey() }.toSet()
-            val targets = candidates.filter { it.second.toDedupKey() !in existing }
-            if (targets.isEmpty()) {
-                _importStatus.value = null
-                _notice.value = if (candidates.isEmpty()) "文件夹中没有 TXT/EPUB" else "扫描完成:没有新书(${candidates.size} 本已入库)"
-                return@launch
-            }
-            var ok = 0
-            var fail = 0
-            targets.forEachIndexed { i, (_, uri) ->
-                _importStatus.value = "导入 ${i + 1}/${targets.size}…"
-                val id = doImport(uri, announce = false)
-                if (id != null) ok++ else fail++
-            }
-            _importStatus.value = null
-            _notice.value = "扫描完成:导入 $ok 本" + if (fail > 0) ",另失败 $fail 本" else ""
+            settingsRepo.setLibraryDir(treeUri.toString())
+            _notice.value = "书库已设置,点「扫描书库」导入书籍"
         }
     }
 
-    /** 递归收集书籍文件(名称, URI);深度与数量设上限防失控。 */
-    private fun collectBookFiles(treeUri: Uri): List<Pair<String, Uri>> {
+    /** 扫描书库(增量入库)。已在扫描中则忽略;配合 [cancelLibraryScan] 可中途取消。 */
+    fun startLibraryScan() {
+        if (scanJob?.isActive == true) return
+        _scanRunning.value = true
+        scanJob = viewModelScope.launch {
+            val treeUri = settingsRepo.libraryDir.firstOrNull()?.let(Uri::parse)
+            if (treeUri == null) {
+                _scanRunning.value = false
+                _notice.value = "请先「设置书库」选择一个文件夹"
+                return@launch
+            }
+            _importError.value = null
+            _importStatus.value = "扫描书库…"
+            var ok = 0
+            var fail = 0
+            try {
+                // DocumentFile 树遍历是同步阻塞 IO,必须离开主线程;
+                // 大目录可能耗时很久,collectBookFiles 内部按节点响应取消
+                val candidates = withContext(Dispatchers.IO) {
+                    runCatching { collectBookFiles(treeUri) }.getOrDefault(emptyList())
+                }
+                val existing = bookDao.getAll().map { Uri.parse(it.uri).toDedupKey() }.toSet()
+                val targets = candidates.filter { it.second.toDedupKey() !in existing }
+                if (targets.isEmpty()) {
+                    _importStatus.value = null
+                    _notice.value = if (candidates.isEmpty()) "书库文件夹中没有 TXT/EPUB" else "扫描完成:没有新书(${candidates.size} 本已入库)"
+                    return@launch
+                }
+                targets.forEachIndexed { i, (_, uri) ->
+                    _importStatus.value = "导入 ${i + 1}/${targets.size}…"
+                    val id = doImport(uri, announce = false)
+                    if (id != null) ok++ else fail++
+                }
+                _importStatus.value = null
+                _notice.value = "扫描完成:导入 $ok 本" + if (fail > 0) ",另失败 $fail 本" else ""
+            } catch (ce: CancellationException) {
+                _importStatus.value = null
+                _notice.value = "扫描已取消:已入库 $ok 本" + if (fail > 0) ",失败 $fail 本" else ""
+                throw ce // 协作式取消必须重抛
+            } catch (t: Throwable) {
+                _importStatus.value = null
+                _importError.value = t.message ?: "扫描失败"
+            } finally {
+                _scanRunning.value = false
+                scanJob = null
+            }
+        }
+    }
+
+    fun cancelLibraryScan() {
+        scanJob?.cancel()
+    }
+
+    /** 递归收集书籍文件(名称, URI);深度与数量设上限防失控。逐节点响应取消。 */
+    private suspend fun collectBookFiles(treeUri: Uri): List<Pair<String, Uri>> {
+        val ctx = coroutineContext // 捕获挂起上下文,供普通局部函数 walk 检查取消
         val out = mutableListOf<Pair<String, Uri>>()
         fun walk(file: androidx.documentfile.provider.DocumentFile, depth: Int) {
-            if (depth > 6 || out.size >= 500) return
+            if (depth > 6 || out.size >= 2000) return
+            ctx.ensureActive() // 巨型目录时用户可中途取消
             runCatching { file.listFiles() }.getOrDefault(emptyArray()).forEach { f ->
                 when {
                     f.isDirectory -> walk(f, depth + 1)

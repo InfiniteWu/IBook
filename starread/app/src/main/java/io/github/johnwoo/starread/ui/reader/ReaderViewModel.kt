@@ -507,14 +507,6 @@ class ReaderViewModel @Inject constructor(
         persistProgress(charOffset)
     }
 
-    /** 跨章衔接:跳到上一章/下一章开头(滑动到章边界时由 UI 调用)。 */
-    fun jumpToAdjacentChapter(delta: Int) {
-        val s = _state.value
-        val target = s.chapterIndex + delta
-        if (target !in s.chapters.indices) return
-        jumpTo(chapterStart(target).toInt())
-    }
-
     fun onPageSelected(page: Int) {
         val s = _state.value
         if (page == s.pageIndex) return

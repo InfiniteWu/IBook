@@ -282,35 +282,25 @@ fun ReaderScreen(
                 Modifier
                     .fillMaxSize()
                     // 被动监听手势(不消费事件,pager 滑动不受影响):
-                    // ① 按下未拖动抬起 = 切换工具栏显隐(边缘 20% 不响应)
-                    // ② 横向大距离滑动到章边界 = 上一章/下一章
-                    .pointerInput(pageCount) {
+                    // 按下未拖动抬起 = 切换工具栏显隐(边缘 20% 不响应)。
+                    // (章边界滑动跳章已按产品决定移除:翻页严格限于章内,
+                    //  左右滑只翻上/下一页,不再劫持为上一章/下一章)
+                    .pointerInput(Unit) {
                         val slop = viewConfiguration.touchSlop
-                        val chapterEdgePx = 200f
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
                             var dragged = false
-                            var endX = down.position.x
                             while (true) {
-                                val event = awaitPointerEvent()
-                                val change = event.changes.first()
-                                endX = change.position.x
+                                val change = awaitPointerEvent().changes.first()
                                 val dx = change.position.x - down.position.x
                                 val dy = change.position.y - down.position.y
                                 if (dx * dx + dy * dy > slop * slop) dragged = true
                                 if (!change.pressed) break
                             }
-                            val netX = endX - down.position.x
-                            when {
-                                !dragged &&
-                                    down.position.x in size.width * 0.2f..size.width * 0.8f ->
-                                    chromeVisible = !chromeVisible
-                                dragged && netX < -chapterEdgePx &&
-                                    pagerState.currentPage >= pageCount - 1 ->
-                                    viewModel.jumpToAdjacentChapter(1)
-                                dragged && netX > chapterEdgePx &&
-                                    pagerState.currentPage == 0 ->
-                                    viewModel.jumpToAdjacentChapter(-1)
+                            if (!dragged &&
+                                down.position.x in size.width * 0.2f..size.width * 0.8f
+                            ) {
+                                chromeVisible = !chromeVisible
                             }
                         }
                     },

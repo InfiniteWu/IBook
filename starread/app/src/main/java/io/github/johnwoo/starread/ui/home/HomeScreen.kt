@@ -17,6 +17,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -67,6 +69,7 @@ fun HomeScreen(
     val books by viewModel.books.collectAsStateWithLifecycle()
     val selectedIds by viewModel.selectedIds.collectAsStateWithLifecycle()
     val importStatus by viewModel.importStatus.collectAsStateWithLifecycle()
+    val scanRunning by viewModel.scanRunning.collectAsStateWithLifecycle()
     val importError by viewModel.importError.collectAsStateWithLifecycle()
     val notice by viewModel.notice.collectAsStateWithLifecycle()
     val transferUrl by viewModel.transferUrl.collectAsStateWithLifecycle()
@@ -83,10 +86,13 @@ fun HomeScreen(
     val drawerIsOpen = drawerState.currentValue == DrawerValue.Open
     val activity = androidx.compose.ui.platform.LocalContext.current as? android.app.Activity
 
-    // MIUI 手势导航左边缘是「返回」:返回键改为开/关设置菜单;只有菜单内「退出应用」才会真正退出
-    BackHandler(enabled = !selecting) {
-        scope.launch {
-            if (drawerIsOpen) drawerState.close() else drawerState.open()
+    // MIUI 手势导航左边缘是「返回」:返回键改为开/关设置菜单;只有菜单内「退出应用」才会真正退出。
+    // 多选模式下返回键 = 取消多选(而非直接退出页面)。
+    BackHandler {
+        when {
+            selecting -> viewModel.exitSelection()
+            drawerIsOpen -> scope.launch { drawerState.close() }
+            else -> scope.launch { drawerState.open() }
         }
     }
 
@@ -134,12 +140,12 @@ fun HomeScreen(
         viewModel.importBackup(uri)
     }
 
-    // 智能导入:扫描文件夹内全部 TXT/EPUB
+    // 书库:选定文件夹仅记住 URI,不自动扫描;由用户主动触发「扫描书库」
     val scanLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree(),
     ) { uri ->
         uri ?: return@rememberLauncherForActivityResult
-        viewModel.scanFolder(uri)
+        viewModel.setLibraryFolder(uri)
     }
 
     // 统一侧滑菜单:左边缘向右滑出;页眉全部操作 + 右下角导入 + 退出均收拢于此
@@ -167,9 +173,14 @@ fun HomeScreen(
                         onClick = { close(); viewModel.cycleSortMode() },
                     )
                     NavigationDrawerItem(
-                        label = { Text("扫描文件夹") },
+                        label = { Text("设置书库") },
                         selected = false,
                         onClick = { close(); scanLauncher.launch(null) },
+                    )
+                    NavigationDrawerItem(
+                        label = { Text("扫描书库") },
+                        selected = false,
+                        onClick = { close(); viewModel.startLibraryScan() },
                     )
                     NavigationDrawerItem(
                         label = { Text("书架备份") },
@@ -204,6 +215,10 @@ fun HomeScreen(
                 },
                 actions = {
                     if (selecting) {
+                        val allSelected = books.isNotEmpty() && selectedIds.size == books.size
+                        TextButton(onClick = viewModel::toggleSelectAll) {
+                            Text(if (allSelected) "取消全选" else "全选")
+                        }
                         if (selectedIds.size == 1) {
                             TextButton(onClick = {
                                 renameTarget = selectedIds.first()
@@ -295,7 +310,16 @@ fun HomeScreen(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         androidx.compose.material3.LinearProgressIndicator(Modifier.fillMaxWidth())
-                        Text(importStatus ?: "", style = MaterialTheme.typography.labelMedium)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(importStatus ?: "", style = MaterialTheme.typography.labelMedium)
+                            if (scanRunning) {
+                                Spacer(Modifier.weight(1f))
+                                TextButton(onClick = viewModel::cancelLibraryScan) { Text("取消") }
+                            }
+                        }
                     }
                 }
             }

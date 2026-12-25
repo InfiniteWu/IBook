@@ -1,6 +1,6 @@
 <resources>
     <string name="app_name">星读阅</string>
-    <string name="home_empty_hint">书架是空的\n点右下角导入一本 TXT 开始阅读</string>
+    <string name="home_empty_hint">书架是空的\n向左滑动屏幕呼唤菜单，打开一本书试试</string>
     <string name="home_import">打开</string>
     <string name="about">非官方致敬重写 · 纯离线 · 零采集</string>
 </resources>
