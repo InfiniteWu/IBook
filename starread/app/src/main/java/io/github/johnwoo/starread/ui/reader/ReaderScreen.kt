@@ -66,7 +66,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import io.github.johnwoo.starread.data.settings.AppSettings
 import io.github.johnwoo.starread.data.settings.ThemeMode
-import kotlin.math.floor
+import androidx.compose.ui.text.rememberTextMeasurer
 
 private const val H_PADDING_DP = 24f
 private const val BOTTOM_BAR_DP = 96f
@@ -217,9 +217,7 @@ fun ReaderScreen(
         return
     }
 
-    val pageCount = remember(state.chapterIndex, state.charsPerPage, state.textLength) {
-        pagesInCurrentChapter(state)
-    }
+    val pageCount = state.pageCount
     // 提升到此处以便正文手势检测器引用(章边界翻页)
     val pagerState = rememberPagerState(pageCount = { pageCount })
 
@@ -242,24 +240,29 @@ fun ReaderScreen(
             .then(paperBg?.let { Modifier.background(it) } ?: Modifier)
             .safeDrawingPadding(),
     ) {
-        // 依据可用区域/字号注入每页字符数
+        // 版式度量:px + 字号/行距/fontScale 注入 VM,由真实测量引擎生成分页断点
         val density = LocalDensity.current
         val usableWidthPx = with(density) { (maxWidth - (H_PADDING_DP * 2).dp).toPx() }
         val usableHeightPx = with(density) { (maxHeight - (BOTTOM_BAR_DP).dp).toPx() }
-        // sp→px 必须经 TypedValue 换算(含系统字体缩放 fontScale);
-        // 旧写法 fontSizeSp * density 漏乘 fontScale,大字体下 charsPerPage 高估 → 文本裁切
-        val fontSizePx = with(density) { settings.fontSizeSp.sp.toPx() }
-        val charsPerPage = remember(usableWidthPx, usableHeightPx, settings) {
-            val charsPerLine = floor(usableWidthPx / fontSizePx).toInt().coerceAtLeast(4)
-            val linesPerPage = floor(usableHeightPx / (fontSizePx * settings.lineHeight)).toInt().coerceAtLeast(2)
-            charsPerLine * linesPerPage
+        val pageMetrics = remember(usableWidthPx, usableHeightPx, settings) {
+            PageMetrics(
+                widthPx = usableWidthPx,
+                heightPx = usableHeightPx,
+                fontSizeSp = settings.fontSizeSp.toFloat(),
+                fontScale = density.fontScale,
+                lineHeightMultiplier = settings.lineHeight,
+            )
         }
-        LaunchedEffect(charsPerPage) { viewModel.setCharsPerPage(charsPerPage) }
+        LaunchedEffect(pageMetrics) { viewModel.setPageMetrics(pageMetrics) }
 
-        // charsPerPage 需经布局测量后注入 VM;注入前 state.charsPerPage=0,
-        // 此时组合 pager 内容槽只能拿到空分段。未就绪时先显示加载指示,
-        // 让 pager 首次组合即带着正确 cpp(避免首屏空白)。
-        if (state.charsPerPage <= 0) {
+        // 真实测量引擎(Compose TextMeasurer):未注入前 VM 以等宽估算回退,不白屏
+        val textMeasurer = rememberTextMeasurer()
+        LaunchedEffect(textMeasurer, density) {
+            viewModel.attachMeasurer(ComposeTextMeasurer(textMeasurer, density))
+        }
+
+        // 分页未就绪(pageCount=0)时先显示加载指示,让 pager 首次组合即有页可渲。
+        if (state.pageCount <= 0) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 androidx.compose.material3.CircularProgressIndicator()
             }
@@ -344,7 +347,7 @@ fun ReaderScreen(
                 HorizontalPager(
                     state = pagerState,
                     modifier = Modifier.fillMaxSize(),
-                    userScrollEnabled = state.charsPerPage > 0,
+                    userScrollEnabled = state.pageCount > 0,
                 ) { page ->
                     Column(
                         modifier = Modifier
@@ -453,19 +456,6 @@ fun ReaderScreen(
 }
 
 private enum class ReaderSheet { TOC, SEARCH, SETTINGS }
-
-private fun pagesInCurrentChapter(state: ReaderUiState): Int {
-    if (state.charsPerPage <= 0) return 1
-    val start = state.chapters.getOrNull(state.chapterIndex)?.start?.toInt() ?: 0
-    // 章末取下一个**严格更大**的 start(跳过「第二章/2.1 同文件」这类同偏移条目),
-    // 与 ReaderPositioning.chapterEnd 一致;否则同偏移会把本章区间压成 0 →
-    // pageCount=0 → HorizontalPager 无页可渲染 → 白屏。
-    val end = state.chapters.drop(state.chapterIndex + 1)
-        .firstOrNull { it.start > start }?.start?.toInt()
-        ?: state.textLength
-    val pages = (((end - start).coerceAtLeast(0)) + state.charsPerPage - 1) / state.charsPerPage
-    return maxOf(1, pages)
-}
 
 @Composable
 private fun BottomControls(
