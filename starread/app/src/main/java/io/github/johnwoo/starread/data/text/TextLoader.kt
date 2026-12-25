@@ -5,17 +5,22 @@ import android.net.Uri
 import dagger.hilt.android.qualifiers.ApplicationContext
 import io.github.johnwoo.starread.data.epub.EpubParser
 import io.github.johnwoo.starread.encoding.CharsetDetector
+import io.github.johnwoo.starread.encoding.StreamingTextDecoder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.FilterInputStream
 import java.io.IOException
+import java.io.InputStream
+import java.io.SequenceInputStream
 import java.security.MessageDigest
 import javax.inject.Inject
 import javax.inject.Singleton
 
 /** 加载后的书本全文。 */
 class LoadedText(
-    val text: String,
+    val text: TextContent,
     val charset: CharsetDetector.Result,
 )
 
@@ -33,8 +38,14 @@ internal fun uriStableName(uri: String): String =
         .joinToString("") { "%02x".format(it) }.take(16)
 
 /**
- * SAF 全文加载:一次读入 → 编码探测 → 解码 → 换行归一化(\r\n / \r → \n)。
- * 字符偏移全链路以归一化后的 String 为准(TOC/进度/分页共用同一坐标系)。
+ * SAF 加载:TXT 走单遍流式管线(前缀探测编码 → CharsetDecoder 增量解码 →
+ * 换行归一化 → 智能排版逐行喂入),全程只持有一份输出 StringBuilder,
+ * 不再有「整读 bytes + 全量解码 String + 归一化/排版副本」的峰值叠加。
+ *
+ * 容量 Strategy:SAF 流拿不到文件总长,无法外推预分配,靠 StringBuilder
+ * 倍增增长(产品上限 20MB,增长拷贝总代价 ~40MB memcpy,可忽略)。
+ *
+ * 字符偏移全链路以管线输出为准(TOC/进度/分页/书签共用同一坐标系)。
  *
  * [smartFormat] 由调用方按书籍记录传入(Book.smartFormat 快照):
  * 导入时定格、阅读时回放,全局开关切换不影响已入库书籍的坐标系。
@@ -43,24 +54,63 @@ internal fun uriStableName(uri: String): String =
 class TextLoader @Inject constructor(
     @ApplicationContext private val context: Context,
 ) {
+
     suspend fun load(uri: Uri, smartFormat: Boolean): LoadedText = withContext(Dispatchers.IO) {
-        val bytes = try {
-            context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                ?: throw IOException("无法打开文件")
+        val raw = try {
+            context.contentResolver.openInputStream(uri) ?: throw IOException("无法打开文件")
         } catch (e: SecurityException) {
             throw IOException("文件授权已失效,请重新导入", e)
         }
-        val result = CharsetDetector.detect(bytes)
-        var text = CharsetDetector.decodeFull(result, bytes)
-        // 换行归一化(偏移坐标系一致性)
-        if (text.contains('\r')) {
-            text = text.replace("\r\n", "\n").replace('\r', '\n')
+        raw.use { input ->
+            // 1) 前缀采样:编码探测只需要头部(Detector 本身也只采样 64KB)
+            val prefix = ByteArray(PROBE_BYTES)
+            var filled = 0
+            while (filled < prefix.size) {
+                val n = input.read(prefix, filled, prefix.size - filled)
+                if (n < 0) break
+                filled += n
+            }
+            val probe = if (filled == prefix.size) prefix else prefix.copyOf(filled)
+            val result = CharsetDetector.detect(probe)
+            val (charset, skip) = CharsetDetector.streamingCharset(result, probe)
+
+            // 2) 单遍管线:前缀(去 BOM)接原流,解码/归一化/排版一气呵成
+            val merged = SequenceInputStream(
+                ByteArrayInputStream(probe, skip, probe.size - skip),
+                /** 收尾时不关闭原流(由外层 use 统一负责)。 */
+                object : FilterInputStream(input) {
+                    override fun close() { /* no-op */ }
+                },
+            )
+            val out = StringBuilder(DEFAULT_CAPACITY)
+            streamingLoad(merged, charset, smartFormat, out)
+            LoadedText(SingleChunkTextContent(out.toString()), result)
         }
-        // 智能排版(书籍级快照;目录生成与阅读加载共用同一路径,坐标系天然一致)
-        if (smartFormat) {
-            text = TextNormalizer.smartFormat(text)
+    }
+
+    private fun streamingLoad(
+        input: InputStream,
+        charset: java.nio.charset.Charset,
+        smartFormat: Boolean,
+        out: StringBuilder,
+    ) {
+        if (!smartFormat) {
+            StreamingTextDecoder.readNormalized(input, charset) { out.append(it) }
+            return
         }
-        LoadedText(text, result)
+        val proc = SmartFormatProcessor()
+        val line = StringBuilder()
+        StreamingTextDecoder.readNormalized(input, charset) { c ->
+            if (c == '\n') {
+                proc.feedLine(line.toString())
+                line.setLength(0)
+            } else {
+                line.append(c)
+            }
+        }
+        // EOF 尾行(无换行收尾)
+        if (line.isNotEmpty()) proc.feedLine(line.toString())
+        out.append(proc.finish())
     }
 
     /** EPUB:缓存 zip → 解析回流文本/目录 → 图片落盘(filesDir/epub/<hash>)。 */
@@ -81,5 +131,13 @@ class TextLoader @Inject constructor(
         } finally {
             tmp.delete()
         }
+    }
+
+    private companion object {
+        /** 编码探测前缀:检测器只用 64KB,取 128KB 富余。 */
+        const val PROBE_BYTES = 128 * 1024
+
+        /** 初始容量:SAF 无总长可外推,取小值靠倍增(见类注释)。 */
+        const val DEFAULT_CAPACITY = 1 shl 16
     }
 }

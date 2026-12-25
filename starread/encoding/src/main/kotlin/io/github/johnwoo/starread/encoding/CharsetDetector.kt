@@ -28,16 +28,24 @@ object CharsetDetector {
 
     /** 用探测结论解码全文(自动跳过 BOM);GB18030 用替换模式兜底生僻字。 */
     fun decodeFull(result: Result, bytes: ByteArray): String {
-        val (charset, _) = result
-        val (name, skip) = when (charset) {
-            Charset0.UTF8 -> "UTF-8" to if (hasUtf8Bom(bytes)) 3 else 0
-            Charset0.GB18030 -> "GB18030" to 0
-            Charset0.UTF16LE -> "UTF-16LE" to if (hasLeBom(bytes)) 2 else 0
-            Charset0.UTF16BE -> "UTF-16BE" to if (hasBeBom(bytes)) 2 else 0
-        }
-        val cs = java.nio.charset.Charset.forName(name)
+        val (cs, skip) = streamingCharset(result, bytes)
         // 偏移构造,免整份 copyOfRange(大文件省一份字节数组拷贝)
         return String(bytes, skip, bytes.size - skip, cs)
+    }
+
+    /**
+     * 流式加载辅助:按探测结论给出应当使用的 java.nio Charset 与
+     * 需要跳过的 BOM 字节数(调用方从解码源里跳过,禁止 U+FEFF 进入正文)。
+     * 与 [decodeFull] 的取 Charset 逻辑同源。
+     */
+    fun streamingCharset(result: Result, head: ByteArray): Pair<java.nio.charset.Charset, Int> {
+        val (name, skip) = when (result.charset) {
+            Charset0.UTF8 -> "UTF-8" to if (hasUtf8Bom(head)) 3 else 0
+            Charset0.GB18030 -> "GB18030" to 0
+            Charset0.UTF16LE -> "UTF-16LE" to if (hasLeBom(head)) 2 else 0
+            Charset0.UTF16BE -> "UTF-16BE" to if (hasBeBom(head)) 2 else 0
+        }
+        return java.nio.charset.Charset.forName(name) to skip
     }
 
     private fun hasUtf8Bom(b: ByteArray) =

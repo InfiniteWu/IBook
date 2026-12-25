@@ -339,7 +339,7 @@ class HomeViewModel @Inject constructor(
                             if (announce) _importStatus.value = "识别编码…"
                             val loaded = textLoader.load(uri, smartFormat)
                             if (announce) _importStatus.value = "生成目录…"
-                            val chapters = tocGenerator.generate(loaded.text)
+                            val chapters = tocGenerator.generate(loaded.text.toString())
                             tocDao.insertAll(
                                 chapters.mapIndexed { i, c ->
                                     TocEntry(bookId = bookId, title = c.title, charOffset = c.charOffset, ord = i)

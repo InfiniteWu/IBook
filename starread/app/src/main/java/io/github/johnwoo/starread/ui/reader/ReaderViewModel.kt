@@ -15,6 +15,8 @@ import io.github.johnwoo.starread.data.entity.TocEntry
 import io.github.johnwoo.starread.data.settings.SettingsRepository
 import io.github.johnwoo.starread.data.settings.ThemeMode
 import io.github.johnwoo.starread.data.text.FormatOffsetMapper
+import io.github.johnwoo.starread.data.text.SingleChunkTextContent
+import io.github.johnwoo.starread.data.text.TextContent
 import io.github.johnwoo.starread.data.text.TextLoader
 import io.github.johnwoo.starread.data.text.TocGenerator
 import io.github.johnwoo.starread.data.text.uriStableName
@@ -191,7 +193,7 @@ class ReaderViewModel @Inject constructor(
                     return@launch
                 }
                 val newText = textLoader.load(android.net.Uri.parse(book.uri), enabled).text
-                val mapper = FormatOffsetMapper(oldText, newText)
+                val mapper = FormatOffsetMapper(oldText.toString(), newText.toString())
                 val s = _state.value
                 val oldOffset = if (s.pageCount > 0 && s.textLength > 0) {
                     pageStart(s.chapterIndex, s.pageIndex).coerceIn(0, oldLen)
@@ -201,7 +203,7 @@ class ReaderViewModel @Inject constructor(
                 // 目录:在新坐标系下整体重建
                 tocDao.clearForBook(bookId)
                 tocDao.insertAll(
-                    tocGenerator.generate(newText).mapIndexed { i, c ->
+                    tocGenerator.generate(newText.toString()).mapIndexed { i, c ->
                         TocEntry(bookId = bookId, title = c.title, charOffset = c.charOffset, ord = i)
                     },
                 )
@@ -250,7 +252,7 @@ class ReaderViewModel @Inject constructor(
     }
 
     private var bookId: Long = -1L
-    private var text: String = ""
+    private var text: TextContent = SingleChunkTextContent("")
 
     /** 分页版式(UI 注入);null = 尚未测量。 */
     private var metrics: PageMetrics? = null
@@ -304,7 +306,7 @@ class ReaderViewModel @Inject constructor(
                     val epub = textLoader.loadEpub(android.net.Uri.parse(book.uri))
                     imageDir = epub.imageDir
                     imageIndex = buildImageIndex(epub.imageDir)
-                    epub.text
+                    SingleChunkTextContent(epub.text)
                 } else {
                     textLoader.load(android.net.Uri.parse(book.uri), book.smartFormat).text
                 }
@@ -417,7 +419,7 @@ class ReaderViewModel @Inject constructor(
             len > MAX_MEASURED_CHARS -> uniformStarts(start, len, m)
             else -> {
                 val rel = io.github.johnwoo.starread.pagination.PagePlanner.planChapter(
-                    text.substring(start, end),
+                    text.subSequence(start, end).toString(),
                     m.widthPx,
                     // 高度预算(px):行高/字体自然高度/首尾 padding 全由排版引擎裁决,
                     // 与渲染容器可用高度同口径,不再有「行数 × 配置行高」折算
@@ -515,7 +517,7 @@ class ReaderViewModel @Inject constructor(
             )
         }
         if (end <= start) return emptyList()
-        val slice = text.substring(start, end)
+        val slice = text.subSequence(start, end).toString()
         if (imageDir == null) {
             // TXT:占位符即使意外出现也按文本渲染
             return listOf(ReaderSegment(false, slice))
@@ -582,11 +584,12 @@ class ReaderViewModel @Inject constructor(
                 if (query.isNotBlank()) {
                     var from = 0
                     while (found.size < limit) {
-                        val at = text.indexOf(query, from, ignoreCase = true)
+                        val hay = text.toString()
+                        val at = hay.indexOf(query, from, ignoreCase = true)
                         if (at < 0) break
                         val ctxStart = maxOf(0, at - 20)
-                        val ctxEnd = minOf(text.length, at + query.length + 20)
-                        found += SearchHit(at, text.substring(ctxStart, ctxEnd).replace("\n", " "))
+                        val ctxEnd = minOf(hay.length, at + query.length + 20)
+                        found += SearchHit(at, hay.substring(ctxStart, ctxEnd).replace("\n", " "))
                         from = at + query.length
                     }
                 }
