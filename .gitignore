@@ -1,0 +1,15 @@
+# Android/Gradle 构建产物
+.gradle/
+build/
+local.properties
+.kotlin/
+
+# IDE
+*.iml
+
+# 签名密钥（永不入库）
+*.keystore
+*.jks
+
+# 本地规划文档（不推送）
+docs/

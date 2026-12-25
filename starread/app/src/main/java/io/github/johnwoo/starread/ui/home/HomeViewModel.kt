@@ -1,0 +1,480 @@
+package io.github.johnwoo.starread.ui.home
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
+import io.github.johnwoo.starread.data.db.BookDao
+import io.github.johnwoo.starread.data.db.TocDao
+import io.github.johnwoo.starread.data.entity.Book
+import io.github.johnwoo.starread.data.entity.TocEntry
+import io.github.johnwoo.starread.data.epub.EpubCoverExtractor
+import io.github.johnwoo.starread.data.text.TextLoader
+import io.github.johnwoo.starread.data.text.TocGenerator
+import io.github.johnwoo.starread.data.text.uriStableName
+import io.github.johnwoo.starread.data.transfer.LanTransferServer
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.concurrent.CancellationException
+import javax.inject.Inject
+
+enum class SortMode { RECENT, ADDED, TITLE }
+
+@OptIn(ExperimentalCoroutinesApi::class)
+@HiltViewModel
+class HomeViewModel @Inject constructor(
+    @ApplicationContext private val context: Context,
+    private val bookDao: BookDao,
+    private val tocDao: TocDao,
+    private val textLoader: TextLoader,
+    private val tocGenerator: TocGenerator,
+    private val backupManager: io.github.johnwoo.starread.data.backup.BackupManager,
+    private val settingsRepo: io.github.johnwoo.starread.data.settings.SettingsRepository,
+) : ViewModel() {
+
+    private val _sortMode = MutableStateFlow(SortMode.RECENT)
+
+    val books: StateFlow<List<Book>> = _sortMode
+        .flatMapLatest { mode ->
+            when (mode) {
+                SortMode.RECENT -> bookDao.observeAll()
+                SortMode.ADDED -> bookDao.observeByAdded()
+                SortMode.TITLE -> bookDao.observeByTitle()
+            }
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    /** 多选模式选中的书籍 id;空集 = 非多选模式。 */
+    private val _selectedIds = MutableStateFlow<Set<Long>>(emptySet())
+    val selectedIds: StateFlow<Set<Long>> = _selectedIds.asStateFlow()
+
+    /** 导入进度描述(null = 空闲)。 */
+    private val _importStatus = MutableStateFlow<String?>(null)
+    val importStatus: StateFlow<String?> = _importStatus.asStateFlow()
+
+    private val _importError = MutableStateFlow<String?>(null)
+    val importError: StateFlow<String?> = _importError.asStateFlow()
+
+    /** 一次性提示(备份结果等)。 */
+    private val _notice = MutableStateFlow<String?>(null)
+    val notice: StateFlow<String?> = _notice.asStateFlow()
+
+    // ---------- 局域网传书 ----------
+
+    private val incomingDir: java.io.File by lazy {
+        java.io.File(context.filesDir, "incoming").apply { mkdirs() }
+    }
+    private var transferServer: LanTransferServer? = null
+
+    /** 传书服务地址(null = 未开启)。 */
+    private val _transferUrl = MutableStateFlow<String?>(null)
+    val transferUrl: StateFlow<String?> = _transferUrl.asStateFlow()
+
+    /** 开启传书服务;失败时走 importError 提示。 */
+    fun startTransfer() {
+        if (_transferUrl.value != null) return
+        _importError.value = null // 清掉上一次失败提示,避免面板内联区展示陈旧错误
+        runCatching {
+            val server = LanTransferServer(incomingDir) { file ->
+                // 上传完成 → 复用 SAF 导入管线(file:// URI 同样可被 contentResolver 读取)
+                import(Uri.fromFile(file))
+            }
+            val url = server.start()
+            transferServer = server
+            _transferUrl.value = url
+        }.onFailure { e ->
+            _importError.value = "传书开启失败:${e.message ?: e.javaClass.simpleName}"
+        }
+    }
+
+    fun stopTransfer() {
+        transferServer?.stop()
+        transferServer = null
+        _transferUrl.value = null
+    }
+
+    override fun onCleared() {
+        stopTransfer()
+        super.onCleared()
+    }
+
+    // ---------- 备份 ----------
+
+    suspend fun exportBackup(target: Uri): Boolean = runCatching {
+        val json = backupManager.export()
+        context.contentResolver.openOutputStream(target)?.use { it.write(json.toByteArray()) }
+            ?: error("无法写入目标文件")
+    }.onSuccess {
+        _notice.value = "备份已导出"
+    }.onFailure {
+        _notice.value = "备份失败:${it.message ?: it.javaClass.simpleName}"
+    }.isSuccess
+
+    fun importBackup(source: Uri) {
+        viewModelScope.launch {
+            runCatching {
+                val json = context.contentResolver.openInputStream(source)?.use {
+                    it.readBytes().toString(Charsets.UTF_8)
+                } ?: error("无法读取备份文件")
+                backupManager.import(json)
+            }.onSuccess { n ->
+                _notice.value = "已恢复 $n 本书,请逐本重新授权文件"
+            }.onFailure {
+                _notice.value = "恢复失败:${it.message ?: it.javaClass.simpleName}"
+            }
+        }
+    }
+
+    // ---------- 失效 URI 重授权 ----------
+
+    fun reauthorize(uri: Uri, bookId: Long) {
+        viewModelScope.launch {
+            // 先在主线程外探活,再回主线程持久化授权
+            val readable = withContext(Dispatchers.IO) {
+                runCatching { context.contentResolver.openInputStream(uri)?.use { it.read() } != null }
+                    .getOrDefault(false)
+            }
+            if (!readable) {
+                _notice.value = "文件不可读,授权失败"
+                return@launch
+            }
+            val newUriStr = uri.toString()
+            if (bookDao.countByUriExcluding(newUriStr, bookId) > 0) {
+                // 恢复备份后选择了已存在的原文件:合并,直接删掉多余条目
+                bookDao.deleteById(bookId)
+                _notice.value = "书架中已有相同文件,已合并"
+                return@launch
+            }
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            }
+            bookDao.reauthorize(bookId, newUriStr)
+            _notice.value = "已重新授权"
+        }
+    }
+
+    // ---------- 书架管理 ----------
+
+    fun cycleSortMode() {
+        _sortMode.value = when (_sortMode.value) {
+            SortMode.RECENT -> SortMode.ADDED
+            SortMode.ADDED -> SortMode.TITLE
+            SortMode.TITLE -> SortMode.RECENT
+        }
+    }
+
+    fun sortLabel(): String = when (_sortMode.value) {
+        SortMode.RECENT -> "最近在读"
+        SortMode.ADDED -> "最近添加"
+        SortMode.TITLE -> "书名"
+    }
+
+    fun toggleSelection(id: Long) {
+        _selectedIds.value = _selectedIds.value.toMutableSet().apply {
+            if (!remove(id)) add(id)
+        }
+    }
+
+    /** 长按进入多选并选中该项。 */
+    fun startSelection(id: Long) {
+        _selectedIds.value = _selectedIds.value + id
+    }
+
+    fun exitSelection() {
+        _selectedIds.value = emptySet()
+    }
+
+    fun rename(id: Long, newTitle: String) {
+        val title = newTitle.trim()
+        if (title.isEmpty()) return
+        viewModelScope.launch { bookDao.rename(id, title) }
+    }
+
+    fun deleteSelected() {
+        val ids = _selectedIds.value
+        if (ids.isEmpty()) return
+        viewModelScope.launch {
+            // 先取书目行:删行后就拿不到 uri/coverPath 了
+            val books = bookDao.getByIds(ids.toList())
+            // 封面/缓存/源文件的删除都是磁盘 IO,挪出主线程
+            withContext(Dispatchers.IO) {
+                // 封面文件一并清理(covers/<id>.<ext>)
+                coversDir.listFiles { f -> ids.any { f.name.startsWith("$it.") } }
+                    ?.forEach { it.delete() }
+                books.forEach { book ->
+                    // EPUB 图片缓存(filesDir/epub/<uri 稳定哈希>)
+                    runCatching {
+                        java.io.File(context.filesDir, "epub/${uriStableName(book.uri)}").deleteRecursively()
+                    }
+                    // 局域网传书的源文件:仅删 canonical 路径确在执行目录 incoming/ 之下的,
+                    // SAF 授权文件与其它路径一律不碰
+                    fileUnderUriIn(book.uri, incomingDir)?.delete()
+                }
+            }
+            bookDao.deleteByIds(ids.toList()) // 子表由 FK CASCADE 清理
+            _selectedIds.value = emptySet()
+        }
+    }
+
+    /** Snackbar 展示完毕后清除一次性消息,避免重组/重进页面时重复弹。 */
+    fun clearError() {
+        _importError.value = null
+    }
+
+    fun clearNotice() {
+        _notice.value = null
+    }
+
+    // ---------- 封面 ----------
+
+    private val coversDir: java.io.File by lazy {
+        java.io.File(context.filesDir, "covers").apply { mkdirs() }
+    }
+
+    init {
+        // 历史 EPUB 补提封面(新导入的在 doImport 里边解析边提)
+        viewModelScope.launch { backfillCovers() }
+    }
+
+    private suspend fun backfillCovers() {
+        bookDao.getAll()
+            .filter { it.format == "epub" && it.uriValid }
+            .forEach { book ->
+                if (book.coverPath != null) return@forEach
+                val path = EpubCoverExtractor.extract(context, Uri.parse(book.uri), coversDir, book.id)
+                if (path != null) bookDao.setCover(book.id, path)
+            }
+    }
+
+    // ---------- 导入 ----------
+
+    /**
+     * SAF 导入:持久授权 → 登记书籍 → 编码探测 + 预读 → 智能目录 → 入库。
+     * @return 书籍 id;≤0 / null = 失败或已在书架。announce=false 时不写进度流(批量扫描用)。
+     */
+    fun import(uri: Uri) {
+        viewModelScope.launch { doImport(uri) }
+    }
+
+    private suspend fun doImport(uri: Uri, announce: Boolean = true): Long? {
+        if (announce) {
+            _importError.value = null
+            _importStatus.value = "正在导入…"
+        }
+        // 编码探测/目录生成/封面提取都是重 IO,整体切 IO 线程,不占 Main
+        return withContext(Dispatchers.IO) {
+            try {
+                // 0a) 按"文件身份"查重:同一文件经单文件选择器与文件夹扫描会得到
+                //     不同 authority 的 URI(document/ vs tree/…/document/),字符串比对会漏
+                val dedupKey = uri.toDedupKey()
+                if (bookDao.getAll().any { Uri.parse(it.uri).toDedupKey() == dedupKey }) {
+                    if (announce) {
+                        _importStatus.value = null
+                        _importError.value = "这本书已在书架上"
+                    }
+                    return@withContext null
+                }
+
+                // 0b) 先探活:URI 指向的文件可能已被移走/删除(picker 的"最近"里常有陈旧项)
+                //     openInputStream 可能返回(null 也要算失败,故用 getOrNull() != null)
+                val probeOk = runCatching {
+                    context.contentResolver.openInputStream(uri)?.use { it.read() }
+                }.getOrNull() != null
+                if (!probeOk) {
+                    if (announce) {
+                        _importStatus.value = null
+                        _importError.value = "导入失败:文件不存在或不可读"
+                    }
+                    return@withContext null
+                }
+
+                // 1) 持久化授权(厂商有数量上限,失败不致命:进阅读时会再提示)
+                try {
+                    context.contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                    )
+                } catch (_: SecurityException) {
+                }
+
+                // 2) 书名/格式
+                val name = queryDisplayName(uri) ?: uri.lastPathSegment ?: "未命名"
+                val format = if (name.lowercase().endsWith(".epub")) "epub" else "txt"
+                // 智能排版在此定格:全局开关只影响之后导入的书(坐标系一经建立不变)
+                val smartFormat = settingsRepo.settings.first().smartFormat
+                val bookId = bookDao.insert(
+                    Book(
+                        uri = uri.toString(),
+                        title = name,
+                        format = format,
+                        smartFormat = smartFormat,
+                    ),
+                )
+                if (bookId <= 0) {
+                    // uri 唯一索引冲突:已在书架
+                    if (announce) _importStatus.value = null
+                    return@withContext null
+                }
+
+                // 3) 预读 + 目录生成(EPUB 目录来自 nav/NCX,天然精确)
+                try {
+                    when (format) {
+                        "txt" -> {
+                            if (announce) _importStatus.value = "识别编码…"
+                            val loaded = textLoader.load(uri, smartFormat)
+                            if (announce) _importStatus.value = "生成目录…"
+                            val chapters = tocGenerator.generate(loaded.text)
+                            tocDao.insertAll(
+                                chapters.mapIndexed { i, c ->
+                                    TocEntry(bookId = bookId, title = c.title, charOffset = c.charOffset, ord = i)
+                                },
+                            )
+                        }
+                        "epub" -> {
+                            if (announce) _importStatus.value = "解析 EPUB…"
+                            val loaded = textLoader.loadEpub(uri)
+                            tocDao.insertAll(
+                                loaded.chapterOffsets.mapIndexed { i, item ->
+                                    TocEntry(
+                                        bookId = bookId,
+                                        title = item.title,
+                                        charOffset = item.offset.toLong(),
+                                        ord = i,
+                                        level = item.level,
+                                    )
+                                },
+                            )
+                            // 自带封面则提取展示
+                            EpubCoverExtractor.extract(context, uri, coversDir, bookId)
+                                ?.let { bookDao.setCover(bookId, it) }
+                        }
+                    }
+                    if (announce) _importStatus.value = null
+                    bookId
+                } catch (ce: CancellationException) {
+                    // 取消≠失败:回滚半成品行(NonCancellable 保证回滚执行完)后原样上抛
+                    withContext(NonCancellable) { bookDao.deleteById(bookId) }
+                    throw ce
+                } catch (e: Exception) {
+                    // 解码/目录失败:回滚 Book 行,不留僵尸条目
+                    bookDao.deleteById(bookId)
+                    if (announce) {
+                        _importStatus.value = null
+                        _importError.value = "导入失败:${e.message ?: e.javaClass.simpleName}"
+                    }
+                    null
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                if (announce) {
+                    _importStatus.value = null
+                    _importError.value = "导入失败:${e.message ?: e.javaClass.simpleName}"
+                }
+                null
+            }
+        }
+    }
+
+    /**
+     * 智能导入:扫描选定文件夹(递归,深度≤6、最多 500 个候选),
+     * 把书架上还没有的 TXT/EPUB 逐本入库;已存在的按 URI 跳过。
+     */
+    fun scanFolder(treeUri: Uri) {
+        viewModelScope.launch {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    treeUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            }
+            _importError.value = null
+            _importStatus.value = "扫描文件夹…"
+            // DocumentFile 树遍历是同步阻塞 IO,必须离开主线程
+            val candidates = withContext(Dispatchers.IO) {
+                runCatching { collectBookFiles(treeUri) }.getOrDefault(emptyList())
+            }
+            val existing = bookDao.getAll().map { Uri.parse(it.uri).toDedupKey() }.toSet()
+            val targets = candidates.filter { it.second.toDedupKey() !in existing }
+            if (targets.isEmpty()) {
+                _importStatus.value = null
+                _notice.value = if (candidates.isEmpty()) "文件夹中没有 TXT/EPUB" else "扫描完成:没有新书(${candidates.size} 本已入库)"
+                return@launch
+            }
+            var ok = 0
+            var fail = 0
+            targets.forEachIndexed { i, (_, uri) ->
+                _importStatus.value = "导入 ${i + 1}/${targets.size}…"
+                val id = doImport(uri, announce = false)
+                if (id != null) ok++ else fail++
+            }
+            _importStatus.value = null
+            _notice.value = "扫描完成:导入 $ok 本" + if (fail > 0) ",另失败 $fail 本" else ""
+        }
+    }
+
+    /** 递归收集书籍文件(名称, URI);深度与数量设上限防失控。 */
+    private fun collectBookFiles(treeUri: Uri): List<Pair<String, Uri>> {
+        val out = mutableListOf<Pair<String, Uri>>()
+        fun walk(file: androidx.documentfile.provider.DocumentFile, depth: Int) {
+            if (depth > 6 || out.size >= 500) return
+            runCatching { file.listFiles() }.getOrDefault(emptyArray()).forEach { f ->
+                when {
+                    f.isDirectory -> walk(f, depth + 1)
+                    f.isFile -> {
+                        val lower = f.name?.lowercase() ?: return@forEach
+                        if (lower.endsWith(".txt") || lower.endsWith(".epub")) {
+                            out += (f.name!! to f.uri)
+                        }
+                    }
+                }
+            }
+        }
+        val root = androidx.documentfile.provider.DocumentFile.fromTreeUri(context, treeUri) ?: return out
+        walk(root, 0)
+        return out
+    }
+
+    private fun queryDisplayName(uri: Uri): String? = runCatching {
+        context.contentResolver.query(uri, null, null, null, null)?.use { c ->
+            val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0 && c.moveToFirst()) c.getString(idx) else null
+        }
+    }.getOrNull()
+}
+
+/**
+ * 外部存储文档 URI 的"文件身份":尾段文档 id(如 `primary:Books/秦吏.epub`)。
+ * 单文件 picker 产出 `…/documents/document/<id>`,文件夹扫描产出
+ * `…/tree/<volume>/document/<id>`——authority 路径不同,尾段 id 相同。
+ */
+private fun Uri.toDedupKey(): String = lastPathSegment ?: toString()
+
+/**
+ * [uri] 为指向 [dir] 之下真实文件的 file:// URI 时返回该文件,否则返回 null。
+ * 以 canonical 路径判定归属:防 `../` 穿越、防误删书架外文件;目录本身/不存在/非 file 协议一律 null。
+ */
+internal fun fileUnderUriIn(uri: String, dir: java.io.File): java.io.File? {
+    if (!uri.startsWith("file://")) return null
+    val raw = uri.removePrefix("file://").substringBefore('?').substringBefore('#')
+    val path = runCatching { java.net.URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw)
+    val file = runCatching { java.io.File(path).canonicalFile }.getOrNull() ?: return null
+    val base = runCatching { dir.canonicalFile }.getOrNull() ?: return null
+    return if (file.toPath().startsWith(base.toPath()) && file.isFile) file else null
+}
