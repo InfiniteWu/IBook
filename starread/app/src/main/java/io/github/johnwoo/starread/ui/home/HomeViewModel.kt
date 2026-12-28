@@ -9,11 +9,9 @@ import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import androidx.room.withTransaction
 import dagger.hilt.android.qualifiers.ApplicationContext
-import io.github.johnwoo.starread.data.ResourceLimits
 import io.github.johnwoo.starread.data.db.BookDao
 import io.github.johnwoo.starread.data.db.StarReadDatabase
 import io.github.johnwoo.starread.data.db.TocDao
-import io.github.johnwoo.starread.data.readTextBounded
 import io.github.johnwoo.starread.data.entity.Book
 import io.github.johnwoo.starread.data.entity.TocEntry
 import io.github.johnwoo.starread.data.epub.EpubCoverExtractor
@@ -52,7 +50,6 @@ class HomeViewModel @Inject constructor(
     private val bookmarkDao: io.github.johnwoo.starread.data.db.BookmarkDao,
     private val textLoader: TextLoader,
     private val tocGenerator: TocGenerator,
-    private val backupManager: io.github.johnwoo.starread.data.backup.BackupManager,
     private val settingsRepo: io.github.johnwoo.starread.data.settings.SettingsRepository,
 ) : ViewModel() {
 
@@ -127,37 +124,10 @@ class HomeViewModel @Inject constructor(
         super.onCleared()
     }
 
-    // ---------- 备份 ----------
-
-    suspend fun exportBackup(target: Uri): Boolean = runCatching {
-        val json = backupManager.export()
-        context.contentResolver.openOutputStream(target)?.use { it.write(json.toByteArray()) }
-            ?: error("无法写入目标文件")
-    }.onSuccess {
-        _notice.value = "备份已导出"
-    }.onFailure {
-        _notice.value = "备份失败:${it.message ?: it.javaClass.simpleName}"
-    }.isSuccess
-
-    fun importBackup(source: Uri) {
-        viewModelScope.launch {
-            runCatching {
-                val json = context.contentResolver.openInputStream(source)?.use {
-                    it.readTextBounded(ResourceLimits.MAX_BACKUP_BYTES)
-                } ?: error("无法读取备份文件")
-                backupManager.import(json)
-            }.onSuccess { n ->
-                _notice.value = "已恢复 $n 本书,请逐本重新授权文件"
-            }.onFailure {
-                _notice.value = "恢复失败:${it.message ?: it.javaClass.simpleName}"
-            }
-        }
-    }
-
     // ---------- 失效 URI 重授权 ----------
 
     /**
-     * 启动书架时懒校验 SAF 持久授权:授权被系统回收(重装/恢复备份等)后自动置 uriValid=false,
+     * 启动书架时懒校验 SAF 持久授权:授权被系统回收(重装/系统清理等)后自动置 uriValid=false,
      * 书架显示「!」并给出重授权入口,避免点开才报「文件授权已失效」却无处可修。
      */
     fun validatePermissions() {

@@ -548,11 +548,11 @@ class ReaderViewModel @Inject constructor(
         }
     }
 
-    /** 跨章衔接:只按需测量目标章一章,不预计算其他章页数。 */
-    private fun goToAdjacentPage(delta: Int) {
-        val pos = positioning ?: return
+    /** 跨章衔接:只按需测量目标章一章,不预计算其他章页数;返回是否成功切章。 */
+    internal fun goToAdjacentPage(delta: Int): Boolean {
+        val pos = positioning ?: return false
         val target = _state.value.chapterIndex + delta
-        if (target !in 0 until pos.chapters.size) return
+        if (target !in 0 until pos.chapters.size) return false
         val plan = ensurePlan(target)
         val page = if (delta > 0) 0 else (plan.pageCount - 1).coerceAtLeast(0)
         val charOffset = plan.starts[page]
@@ -566,6 +566,7 @@ class ReaderViewModel @Inject constructor(
             )
         }
         persistProgress(charOffset, force = true)
+        return true
     }
 
     fun onPageSelected(page: Int) {

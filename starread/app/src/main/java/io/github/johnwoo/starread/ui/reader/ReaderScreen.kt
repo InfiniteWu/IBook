@@ -227,9 +227,6 @@ fun ReaderScreen(
     }
 
     val pageCount = state.pageCount
-    // 章内页 + 前后各一个哨兵页:哨兵落位时由 VM 协调按需加载上一/下一章
-    val pagerPageCount = pageCount + 2
-    val pagerState = rememberPagerState(pageCount = { pagerPageCount })
 
     // 纸质底色(护眼):米黄/豆绿;FOLLOW 跟随系统主题
     // CARP-Contrast:豆绿由灰绿 #DCE7D2 调淡为柔薄荷 #EDF4E6,拉远与字色的硬对比
@@ -310,33 +307,20 @@ fun ReaderScreen(
                         }
                     },
             ) {
-                // VM → pager(外部跳转:目录/书签/跨章协调后的落位,始终落在章内真实页 1..pageCount)
-                LaunchedEffect(state.chapterIndex, state.pageIndex) {
-                    val target = (state.pageIndex + 1).coerceIn(0, (pagerState.pageCount - 1).coerceAtLeast(0))
-                    if (pagerState.currentPage != target) {
-                        pagerState.scrollToPage(target)
-                    }
-                }
-                // 耳机线控 → pager(到达哨兵页时同样由 VM 协调跨章)
-                LaunchedEffect(pagerState) {
-                    viewModel.pageCommands.collect { delta ->
-                        val target = (pagerState.currentPage + delta)
-                            .coerceIn(0, (pagerState.pageCount - 1).coerceAtLeast(0))
-                        if (target != pagerState.currentPage) pagerState.scrollToPage(target)
-                    }
-                }
-                HorizontalPager(
-                    state = pagerState,
+                ChapterPager(
+                    chapterIndex = state.chapterIndex,
+                    pageIndex = state.pageIndex,
+                    pageCount = pageCount,
+                    onPageSelected = viewModel::onPageSelected,
+                    onPrevChapter = { viewModel.goToAdjacentPage(-1) },
+                    onNextChapter = { viewModel.goToAdjacentPage(1) },
+                    pageCommands = viewModel.pageCommands,
                     modifier = Modifier.fillMaxSize(),
-                    userScrollEnabled = state.pageCount > 0,
                 ) { page ->
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(
-                                start = H_PADDING_DP.dp,
-                                end = H_PADDING_DP.dp,
-                            ),
+                            .padding(start = H_PADDING_DP.dp, end = H_PADDING_DP.dp),
                     ) {
                         for (seg in viewModel.segmentsFor(state, page)) {
                             if (seg.isImage) {
@@ -351,20 +335,6 @@ fun ReaderScreen(
                                     color = paperFg,
                                 )
                             }
-                        }
-                    }
-                }
-                // pager → VM(settledPage 而非 currentPage:
-                //  程序化 scrollToPage 途中 currentPage 会连续变化并回写 VM,
-                //  与 jumpTo 的状态更新形成竞态,可能把进度打回旧页)
-                LaunchedEffect(pagerState) {
-                    snapshotFlow { pagerState.settledPage }.collect { page ->
-                        val before = viewModel.state.value.chapterIndex to viewModel.state.value.pageIndex
-                        viewModel.onPagerPageSelected(page)
-                        val after = viewModel.state.value.chapterIndex to viewModel.state.value.pageIndex
-                        // 全书首/末页没有相邻章:从哨兵弹回章内真实页,避免多出一张重复空翻页
-                        if (after == before && (page == 0 || page == pagerPageCount - 1)) {
-                            pagerState.scrollToPage(if (page == 0) 1 else pagerPageCount - 2)
                         }
                     }
                 }
@@ -470,10 +440,21 @@ private fun BottomControls(
     onOpenSettings: () -> Unit,
 ) {
     Column(Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, bottom = 24.dp)) {
-        LinearProgressIndicator(
-            progress = { percent },
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
-        )
+        // 进度条 + 百分比数字:跨设备恢复进度时,用户可据数字在设置里「跳转到 %」直接落位
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            LinearProgressIndicator(
+                progress = { percent },
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                "${(percent * 100).toInt()}%",
+                style = MaterialTheme.typography.labelSmall,
+                modifier = Modifier.padding(start = 8.dp),
+            )
+        }
         Row(
             Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceAround,

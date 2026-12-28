@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- androidTest 专用 Compose 宿主(仅 debug 变体打包,不进入 release) -->
+    <application>
+        <activity
+            android:name="io.github.johnwoo.starread.TestComposeActivity"
+            android:exported="true" />
+    </application>
+</manifest>

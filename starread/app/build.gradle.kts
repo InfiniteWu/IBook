@@ -91,7 +91,9 @@ dependencies {
     // JVM 单测用真实 XmlPullParser(android.jar 里的是打桩版);纯测试类路径
     testImplementation("net.sf.kxml:kxml2:2.3.0")
 
-    // 迁移仪器测试(真机/模拟器执行)
+    // 迁移与 Compose 跨章 Pager 仪器测试(真机/模拟器执行)
     androidTestImplementation("androidx.test:runner:1.6.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation(platform(libs.compose.bom))
+    androidTestImplementation("androidx.compose.ui:ui-test-junit4")
 }

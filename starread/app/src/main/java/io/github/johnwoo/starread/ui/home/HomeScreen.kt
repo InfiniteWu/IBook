@@ -78,7 +78,6 @@ fun HomeScreen(
     var renameTarget by remember { mutableStateOf<Long?>(null) }
     var renameText by remember { mutableStateOf("") }
     var reauthTarget by remember { mutableStateOf<Long?>(null) }
-    var backupSheet by remember { mutableStateOf(false) }
     var transferSheet by remember { mutableStateOf(false) }
     var showAbout by remember { mutableStateOf(false) }
     val drawerState = androidx.compose.material3.rememberDrawerState(DrawerValue.Closed)
@@ -126,20 +125,6 @@ fun HomeScreen(
         if (uri != null && id != null) viewModel.reauthorize(uri, id)
     }
 
-    // 备份导出
-    val exporter = rememberLauncherForActivityResult(
-        ActivityResultContracts.CreateDocument("application/json"),
-    ) { uri ->
-        uri ?: return@rememberLauncherForActivityResult
-        scope.launch { viewModel.exportBackup(uri) }
-    }
-    val importerBackup = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument(),
-    ) { uri ->
-        uri ?: return@rememberLauncherForActivityResult
-        viewModel.importBackup(uri)
-    }
-
     // 书库:选定文件夹仅记住 URI,不自动扫描;由用户主动触发「扫描书库」
     val scanLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree(),
@@ -181,11 +166,6 @@ fun HomeScreen(
                         label = { Text("扫描书库") },
                         selected = false,
                         onClick = { close(); viewModel.startLibraryScan() },
-                    )
-                    NavigationDrawerItem(
-                        label = { Text("书架备份") },
-                        selected = false,
-                        onClick = { close(); backupSheet = true },
                     )
                     NavigationDrawerItem(
                         label = { Text(if (transferUrl != null) "局域网传书·已开启" else "局域网传书") },
@@ -325,33 +305,6 @@ fun HomeScreen(
             }
         }
     }
-    }
-
-    // 备份面板
-    if (backupSheet) {
-        androidx.compose.material3.ModalBottomSheet(onDismissRequest = { backupSheet = false }) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("书架备份", style = MaterialTheme.typography.titleMedium)
-                Text(
-                    "仅含书名/格式/进度/目录/书签,不含文件本身与授权;恢复后需重新选择文件。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                HorizontalDivider(Modifier.padding(vertical = 4.dp))
-                TextButton(
-                    onClick = {
-                        backupSheet = false
-                        exporter.launch("starread-backup.json")
-                    },
-                ) { Text("导出备份…") }
-                TextButton(
-                    onClick = {
-                        backupSheet = false
-                        importerBackup.launch(arrayOf("application/json", "text/plain", "*/*"))
-                    },
-                ) { Text("从备份恢复…") }
-            }
-        }
     }
 
     // 局域网传书面板
