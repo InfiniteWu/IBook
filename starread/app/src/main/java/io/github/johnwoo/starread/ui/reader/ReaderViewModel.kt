@@ -6,12 +6,15 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import androidx.room.withTransaction
 import io.github.johnwoo.starread.data.db.BookDao
 import io.github.johnwoo.starread.data.db.BookmarkDao
+import io.github.johnwoo.starread.data.db.StarReadDatabase
 import io.github.johnwoo.starread.data.db.TocDao
 import io.github.johnwoo.starread.data.epub.EpubParser
 import io.github.johnwoo.starread.data.entity.Bookmark
 import io.github.johnwoo.starread.data.entity.TocEntry
+import io.github.johnwoo.starread.data.progress.ReadingProgressSaver
 import io.github.johnwoo.starread.data.settings.SettingsRepository
 import io.github.johnwoo.starread.data.settings.ThemeMode
 import io.github.johnwoo.starread.data.text.FormatOffsetMapper
@@ -26,6 +29,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -42,7 +46,7 @@ data class ReaderUiState(
     val error: String? = null,
     val title: String = "",
     val textLength: Int = 0,
-    /** 当前章页数(0 = 分页参数未就绪,UI 应显示加载态)。 */
+    /** 当前章页数(0 = 分页参数未就绪,UI 应显示加载态);Pager 另有前后哨兵页。 */
     val pageCount: Int = 0,
     val chapters: List<ChapterPos> = emptyList(),
     val chapterIndex: Int = 0,
@@ -77,9 +81,11 @@ class ReaderViewModel @Inject constructor(
     private val bookDao: BookDao,
     private val tocDao: TocDao,
     private val bookmarkDao: BookmarkDao,
+    private val database: StarReadDatabase,
     private val textLoader: TextLoader,
     private val tocGenerator: TocGenerator,
     private val settingsRepository: SettingsRepository,
+    private val progressSaver: ReadingProgressSaver,
 ) : ViewModel() {
 
     val settings: StateFlow<io.github.johnwoo.starread.data.settings.AppSettings> =
@@ -157,77 +163,98 @@ class ReaderViewModel @Inject constructor(
         viewModelScope.launch { settingsRepository.setSmartFormat(enabled) }
     }
 
-    /**
-     * 阅读页智能排版开关入口(M2:单书实时切换):
-     * 更新全局口径(影响后续导入)+ 立即对当前书生效。
-     */
-    fun onSmartFormatToggled(enabled: Boolean) {
-        setSmartFormat(enabled)
-        switchSmartFormat(enabled)
-    }
+    /** 阅读页智能排版开关入口:全局口径与当前书在同一次成功切换后一并落地。 */
+    fun onSmartFormatToggled(enabled: Boolean) = switchSmartFormat(enabled)
 
-    /** 书目定位列表(含虚拟"正文开头"章:无目录或首章不在 0 时,0 → 首章自成一篇)。 */
-    private fun buildChapters(entries: List<TocEntry>): List<ChapterPos> = buildList {
-        if (entries.isEmpty() || entries.first().charOffset > 0) {
-            add(ChapterPos("正文开头", 0))
-        }
-        entries.forEach { add(ChapterPos(it.title, it.charOffset, it.level)) }
-    }
+    /** 书目定位列表(无目录合成「正文开头」;有目录首章归零,避免 1 页前置短章卡住翻页)。 */
+    private fun buildChapters(entries: List<TocEntry>): List<ChapterPos> = buildReaderChapters(entries)
+
+    /** 事务外预计算好的新坐标系数据。 */
+    private data class PreparedSwitch(
+        val newText: TextContent,
+        val toc: List<TocEntry>,
+        /** (bookmarkId, 新字符偏移);百分比在事务内按新文本长度统一重算。 */
+        val bookmarks: List<Pair<Long, Int>>,
+        val newOffset: Int,
+    )
 
     /**
-     * 单书排版切换落地:重排文本 → 新生儿理坐标系目录 → 锚点法映射阅读位置与书签。
-     * 失败时恢复可交互状态并提示,不破坏原书籍数据。
+     * 单书排版切换落地:重排文本 → 新坐标系目录 → 锚点法映射阅读位置与书签。
+     *
+     * 两阶段加固:
+     * 1) 事务外完成全部 IO/CPU 重计算(离开 Main,避免拖动设置时卡顿);
+     * 2) 单个 Room 事务落地目录/书签/书目 smartFormat;
+     * 3) 只有事务成功后才更新全局口径与内存状态。
+     * 中途异常或取消时数据库只保留旧版本或完整新版本,全局口径不提前漂移。
      */
     private fun switchSmartFormat(enabled: Boolean) {
         viewModelScope.launch {
             val book = bookDao.getById(bookId) ?: return@launch
-            if (book.smartFormat == enabled) return@launch
+            if (book.smartFormat == enabled) {
+                settingsRepository.setSmartFormat(enabled)
+                return@launch
+            }
             val oldText = text
             val oldLen = oldText.length
             _state.update { it.copy(loading = true, error = null) }
             try {
                 if (book.format == "epub") {
-                    // EPUB 不经排版管线,仅记录书目口径
-                    bookDao.setSmartFormat(bookId, enabled)
+                    // EPUB 不经排版管线,仅记录书目口径与全局口径
+                    withContext(Dispatchers.IO) {
+                        database.withTransaction { bookDao.setSmartFormat(bookId, enabled) }
+                    }
+                    settingsRepository.setSmartFormat(enabled)
                     _state.update { it.copy(loading = false) }
                     return@launch
                 }
-                val newText = textLoader.load(android.net.Uri.parse(book.uri), enabled).text
-                val mapper = FormatOffsetMapper(oldText.toString(), newText.toString())
                 val s = _state.value
                 val oldOffset = if (s.pageCount > 0 && s.textLength > 0) {
                     pageStart(s.chapterIndex, s.pageIndex).coerceIn(0, oldLen)
                 } else {
                     (s.percent * oldLen).toInt().coerceIn(0, oldLen)
                 }
-                // 目录:在新坐标系下整体重建
-                tocDao.clearForBook(bookId)
-                tocDao.insertAll(
-                    tocGenerator.generate(newText.toString()).mapIndexed { i, c ->
+                val prepared = withContext(Dispatchers.Default) {
+                    val newText = textLoader.load(android.net.Uri.parse(book.uri), enabled).text
+                    val mapper = FormatOffsetMapper(oldText.toString(), newText.toString())
+                    val newToc = tocGenerator.generate(newText.toString()).mapIndexed { i, c ->
                         TocEntry(bookId = bookId, title = c.title, charOffset = c.charOffset, ord = i)
-                    },
-                )
-                // 书签:锚点逐个找回,找不到按百分比兜底,并同步修正百分比
-                bookmarkDao.getForBook(bookId).forEach { bm ->
-                    val mapped = (mapper.mapOffset(bm.charOffset.toInt())
-                        ?: (bm.percent * newText.length).toInt()).coerceIn(0, newText.length)
-                    bookmarkDao.updateOffset(
-                        id = bm.id,
-                        charOffset = mapped.toLong(),
-                        percent = if (newText.isNotEmpty()) mapped.toFloat() / newText.length else 0f,
-                    )
+                    }
+                    // 书签:锚点逐个找回,找不到按百分比兜底
+                    val mappedBookmarks = bookmarkDao.getForBook(bookId).map { bm ->
+                        val mapped = (mapper.mapOffset(bm.charOffset.toInt())
+                            ?: (bm.percent * newText.length).toInt()).coerceIn(0, newText.length)
+                        bm.id to mapped
+                    }
+                    val newOffset = (mapper.mapOffset(oldOffset)
+                        ?: if (oldLen > 0) (oldOffset.toDouble() / oldLen * newText.length).toInt() else 0
+                        ).coerceIn(0, newText.length)
+                    PreparedSwitch(newText, newToc, mappedBookmarks, newOffset)
                 }
-                bookDao.setSmartFormat(bookId, enabled)
-                text = newText
+                withContext(Dispatchers.IO) {
+                    database.withTransaction {
+                        tocDao.clearForBook(bookId)
+                        tocDao.insertAll(prepared.toc)
+                        prepared.bookmarks.forEach { (id, mapped) ->
+                            bookmarkDao.updateOffset(
+                                id = id,
+                                charOffset = mapped.toLong(),
+                                percent = if (prepared.newText.isNotEmpty()) {
+                                    mapped.toFloat() / prepared.newText.length
+                                } else 0f,
+                            )
+                        }
+                        bookDao.setSmartFormat(bookId, enabled)
+                    }
+                }
+                // 事务成功后再改全局口径:避免本书切换失败时全局设置先行漂移
+                settingsRepository.setSmartFormat(enabled)
+                text = prepared.newText
                 val chapterList = buildChapters(tocDao.getForBook(bookId))
-                positioning = ReaderPositioning(chapterList, newText.length)
-                val newOffset = (mapper.mapOffset(oldOffset)
-                    ?: if (oldLen > 0) (oldOffset.toDouble() / oldLen * newText.length).toInt() else 0
-                    ).coerceIn(0, newText.length)
+                positioning = ReaderPositioning(chapterList, prepared.newText.length)
                 _state.update {
-                    it.copy(loading = false, textLength = newText.length, chapters = chapterList)
+                    it.copy(loading = false, textLength = prepared.newText.length, chapters = chapterList)
                 }
-                jumpTo(newOffset)
+                jumpTo(prepared.newOffset)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -278,8 +305,8 @@ class ReaderViewModel @Inject constructor(
      */
     private var pendingJumpOffset: Int? = null
 
-    private var lastProgressSaveAt = 0L
-    private val cleanupScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO)
+    /** 全文搜索任务:新查询取消旧任务,避免过期结果覆盖新结果。 */
+    private var searchJob: Job? = null
 
     private companion object {
         /** 参与全文测量规划的章长度上限;超限退回等宽估算,防超长章主线程卡顿。 */
@@ -336,6 +363,10 @@ class ReaderViewModel @Inject constructor(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                // 授权被系统回收时立即落 uriValid=false,返回书架即出现「!」重授权入口
+                if (e is SecurityException || e.message?.contains("文件授权已失效") == true) {
+                    runCatching { bookDao.setUriValid(bookId, false) }
+                }
                 _state.update { it.copy(loading = false, error = e.message ?: "加载失败") }
             }
         }
@@ -362,8 +393,7 @@ class ReaderViewModel @Inject constructor(
     }
 
     /**
-     * UI 注入:版式参数变化 → 章节分页计划全部作废、按新参数重算,
-     * 阅读位置以「当前页起点」为锚保持不变(与旧 setCharsPerPage 同语义)。
+     * UI 注入:版式参数变化 → 仅当前章分页计划作废,按当前页起点锚定重算。
      */
     fun setPageMetrics(metrics: PageMetrics) {
         if (metrics == this.metrics) return
@@ -431,16 +461,13 @@ class ReaderViewModel @Inject constructor(
         val path: String
         val starts: IntArray = when {
             len == 0 -> { path = "empty"; intArrayOf(start) }
-            m == null || meas == null -> { path = "pending"; intArrayOf(start) } // 参数未就绪:占位单页,就绪后会重算
-            // 超长章(伪一章)不做全文测量:退回等宽估算,避免主线程长卡顿
+            m == null || meas == null -> { path = "pending"; intArrayOf(start) }
             len > MAX_MEASURED_CHARS -> { path = "uniform"; uniformStarts(start, len, m) }
             else -> {
                 path = "measured"
                 val rel = io.github.johnwoo.starread.pagination.PagePlanner.planChapter(
                     text.subSequence(start, end).toString(),
                     m.widthPx,
-                    // 高度预算(px):行高/字体自然高度/首尾 padding 全由排版引擎裁决,
-                    // 与渲染容器可用高度同口径,不再有「行数 × 配置行高」折算
                     m.heightPx,
                     io.github.johnwoo.starread.pagination.TextMeasurer.Style(
                         fontSizeSp = m.fontSizeSp,
@@ -463,10 +490,7 @@ class ReaderViewModel @Inject constructor(
 
     /**
      * 等宽回退:charsPerLine × linesPerPage(与旧 ReaderScreen 公式一致)。
-     *
-     * 已知的不精确(故只作怪物文件的兜底,常规书一律走测量路径):
-     * 段落换行与避头禁则会让实际行数多于估算,页可能溢出。乘 0.95
-     * 行尾浪费裕量降低概率(非保证);页底宁可略空不可切字。
+     * 只作怪物文件兜底;常规章一律走真实测量路径。
      */
     private fun uniformStarts(start: Int, len: Int, m: PageMetrics): IntArray {
         val charsPerLine = (m.widthPx / m.fontSizePx).toInt().coerceAtLeast(1)
@@ -481,12 +505,11 @@ class ReaderViewModel @Inject constructor(
 
     private fun chapterStart(index: Int): Long = positioning?.chapterStart(index) ?: 0L
 
-    /** 跳转到全局字符偏移(目录跳转/书签/进度恢复共用)。 */
+    /** 跳转到全局字符偏移(目录跳转/书签/进度恢复共用),落位到所在章的页。 */
     fun jumpTo(offset: Int) {
         val pos = positioning
         val m = metrics
         if (pos == null || m == null || pos.textLength <= 0) {
-            // 加载/版式未就绪(首帧前):暂存,待参数到达后消费,不得丢弃
             pendingJumpOffset = offset
             return
         }
@@ -504,7 +527,45 @@ class ReaderViewModel @Inject constructor(
                 pageCount = plan.pageCount,
             )
         }
-        persistProgress(charOffset)
+        persistProgress(charOffset, force = true)
+    }
+
+    /**
+     * Pager 落位回调(含前后哨兵页):
+     * - 哨兵以外的页:当前章内翻页;
+     * - 尾部哨兵:下一章存在则按需加载并落其首页,否则留在末页;
+     * - 头部哨兵:上一章存在则加载并落其末页,否则留在首页。
+     * 语义恒为「翻到下一页/上一页」,不跳过本章任何页面,也不把横滑劫持为跳章。
+     */
+    fun onPagerPageSelected(pagerPage: Int) {
+        val s = _state.value
+        val n = s.pageCount
+        when {
+            n <= 0 -> return
+            pagerPage in 1..n -> onPageSelected(pagerPage - 1)
+            pagerPage == n + 1 -> goToAdjacentPage(1)
+            pagerPage == 0 -> goToAdjacentPage(-1)
+        }
+    }
+
+    /** 跨章衔接:只按需测量目标章一章,不预计算其他章页数。 */
+    private fun goToAdjacentPage(delta: Int) {
+        val pos = positioning ?: return
+        val target = _state.value.chapterIndex + delta
+        if (target !in 0 until pos.chapters.size) return
+        val plan = ensurePlan(target)
+        val page = if (delta > 0) 0 else (plan.pageCount - 1).coerceAtLeast(0)
+        val charOffset = plan.starts[page]
+        pendingJumpOffset = null
+        _state.update {
+            it.copy(
+                chapterIndex = target,
+                pageIndex = page,
+                pageCount = plan.pageCount,
+                percent = if (it.textLength > 0) charOffset.toFloat() / it.textLength else 0f,
+            )
+        }
+        persistProgress(charOffset, force = true)
     }
 
     fun onPageSelected(page: Int) {
@@ -527,15 +588,19 @@ class ReaderViewModel @Inject constructor(
      * charsPerPage/章节变化时内容槽能正确重组。
      */
     fun segmentsFor(s: ReaderUiState, page: Int): List<ReaderSegment> {
-        if (s.pageCount <= 0) return emptyList()
-        val start = pageStart(s.chapterIndex, page).coerceIn(0, text.length)
-        val end = if (page + 1 < (plans[s.chapterIndex]?.pageCount ?: 0)) {
-            (plans[s.chapterIndex]?.starts?.getOrNull(page + 1) ?: text.length).coerceIn(0, text.length)
+        val n = s.pageCount
+        if (n <= 0) return emptyList()
+        // 前后哨兵页分别复用本章首/末页内容,滑动跨章时不露白
+        val interior = when {
+            page <= 0 -> 0
+            page > n -> n - 1
+            else -> page - 1
+        }
+        val start = pageStart(s.chapterIndex, interior).coerceIn(0, text.length)
+        val end = if (interior + 1 < n) {
+            pageStart(s.chapterIndex, interior + 1).coerceIn(0, text.length)
         } else {
-            minOf(
-                positioning?.chapterEnd(s.chapterIndex)?.toInt() ?: text.length,
-                text.length,
-            )
+            minOf(positioning?.chapterEnd(s.chapterIndex)?.toInt() ?: text.length, text.length)
         }
         if (end <= start) return emptyList()
         val slice = text.subSequence(start, end).toString()
@@ -597,51 +662,50 @@ class ReaderViewModel @Inject constructor(
         viewModelScope.launch { bookmarkDao.deleteById(id) }
     }
 
+    /** 全文搜索:取消旧任务 + 全文快照一次拷贝,避免连续输入时旧结果覆盖新结果。 */
     fun search(query: String, limit: Int = 200) {
-        viewModelScope.launch {
+        searchJob?.cancel()
+        if (query.isBlank()) {
+            _state.update { it.copy(searchResults = emptyList()) }
+            return
+        }
+        val hay = text.toString() // SingleChunkTextContent 直接返回底层 String,零额外拷贝
+        val job = viewModelScope.launch {
             // 全书 indexOf 是 CPU 密集活,放 Default 池,大文件不卡主线程
             val hits = withContext(Dispatchers.Default) {
                 val found = mutableListOf<SearchHit>()
-                if (query.isNotBlank()) {
-                    var from = 0
-                    while (found.size < limit) {
-                        val hay = text.toString()
-                        val at = hay.indexOf(query, from, ignoreCase = true)
-                        if (at < 0) break
-                        val ctxStart = maxOf(0, at - 20)
-                        val ctxEnd = minOf(hay.length, at + query.length + 20)
-                        found += SearchHit(at, hay.substring(ctxStart, ctxEnd).replace("\n", " "))
-                        from = at + query.length
-                    }
+                var from = 0
+                while (found.size < limit) {
+                    val at = hay.indexOf(query, from, ignoreCase = true)
+                    if (at < 0) break
+                    val ctxStart = maxOf(0, at - 20)
+                    val ctxEnd = minOf(hay.length, at + query.length + 20)
+                    found += SearchHit(at, hay.substring(ctxStart, ctxEnd).replace("\n", " "))
+                    from = at + query.length
                 }
                 found
             }
             _state.update { it.copy(searchResults = hits) }
         }
+        searchJob = job
     }
 
-    /** 节流写库:≥1.5s 才落一次,离开页面时由 clear() 兜底强写。 */
-    private fun persistProgress(charOffset: Int) {
-        val now = System.currentTimeMillis()
-        if (now - lastProgressSaveAt < 1_500) return
-        lastProgressSaveAt = now
-        viewModelScope.launch {
-            bookDao.updateProgress(
-                id = bookId,
-                charOffset = charOffset.toLong(),
-                percent = _state.value.percent,
-            )
+    /** 进度写库:普通翻页节流;跳转/后台/退页强制立即写;由 Application 级 Saver 串行落库。 */
+    private fun persistProgress(charOffset: Int, force: Boolean = false) {
+        progressSaver.save(bookId, charOffset, _state.value.percent, force)
+    }
+
+    /** 离开页面/切后台时强制保存当前页进度。 */
+    fun flushProgress() {
+        val s = _state.value
+        if (bookId > 0 && s.pageCount > 0 && s.textLength > 0) {
+            persistProgress(pageStart(s.chapterIndex, s.pageIndex), force = true)
         }
     }
 
     override fun onCleared() {
+        searchJob?.cancel()
+        flushProgress()
         super.onCleared()
-        val s = _state.value
-        if (bookId > 0 && s.pageCount > 0 && s.textLength > 0) {
-            val charOffset = pageStart(s.chapterIndex, s.pageIndex)
-            cleanupScope.launch {
-                bookDao.updateProgress(bookId, charOffset.toLong(), s.percent)
-            }
-        }
     }
 }

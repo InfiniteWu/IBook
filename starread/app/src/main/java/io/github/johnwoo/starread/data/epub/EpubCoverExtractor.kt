@@ -2,6 +2,8 @@ package io.github.johnwoo.starread.data.epub
 
 import android.content.Context
 import android.net.Uri
+import io.github.johnwoo.starread.data.ResourceLimits
+import io.github.johnwoo.starread.data.copyBoundedTo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.xmlpull.v1.XmlPullParser
@@ -16,8 +18,6 @@ import java.util.zip.ZipFile
  */
 object EpubCoverExtractor {
 
-    private const val MAX_ZIP_BYTES = 200L * 1024 * 1024
-
     private class Item(val href: String, val mediaType: String, val properties: String)
 
     /**
@@ -25,14 +25,22 @@ object EpubCoverExtractor {
      * @return 落盘文件;无封面或任何异常返回 null(静默,不打扰导入流程)。
      */
     suspend fun extract(context: Context, uri: Uri, destDir: File, bookId: Long): String? =
-        withContext(Dispatchers.IO) {
+        extractWithLimits(context, uri, destDir, bookId, ResourceLimits.Config.DEFAULT)
+
+    internal suspend fun extractWithLimits(
+        context: Context,
+        uri: Uri,
+        destDir: File,
+        bookId: Long,
+        limits: ResourceLimits.Config,
+    ): String? = withContext(Dispatchers.IO) {
             val tmp = File(context.cacheDir, "cover_$bookId.zip")
             try {
+                // 复制过程即按流限幅(100MB),不再先全量落盘再检查长度
                 context.contentResolver.openInputStream(uri)?.use { input ->
-                    tmp.outputStream().use { input.copyTo(it, 64 * 1024) }
+                    tmp.outputStream().use { input.copyBoundedTo(it, limits.maxEpubBytes) }
                 } ?: return@withContext null
-                if (tmp.length() > MAX_ZIP_BYTES) return@withContext null
-                runCatching { extractFromZip(tmp, destDir, bookId) }.getOrNull()
+                runCatching { extractFromZip(tmp, destDir, bookId, limits) }.getOrNull()
             } catch (_: Exception) {
                 null
             } finally {
@@ -40,7 +48,12 @@ object EpubCoverExtractor {
             }
         }
 
-    private fun extractFromZip(zipFile: File, destDir: File, bookId: Long): String? =
+    internal fun extractFromZip(
+        zipFile: File,
+        destDir: File,
+        bookId: Long,
+        limits: ResourceLimits.Config,
+    ): String? =
         ZipFile(zipFile).use { zip ->
             val container = zip.getEntry("META-INF/container.xml") ?: return@use null
             val opfPath = zip.getInputStream(container).use { readContainerPath(it) }
@@ -82,7 +95,8 @@ object EpubCoverExtractor {
             // href 相对 OPF 目录解析(容忍 %20 等转义与 ../ 层级)
             val resolved = resolveZipPath(opfDir, cover.href) ?: return@use null
             val entry = zip.getEntry(resolved) ?: return@use null
-            if (entry.isDirectory || entry.size > 20L * 1024 * 1024) return@use null
+            // entry.size 仅作快速否决;真正上限由 copyBoundedTo 在实际解压流上执行
+            if (entry.isDirectory || entry.size > limits.maxImageBytes) return@use null
 
             val ext = when {
                 cover.mediaType.contains("png") -> "png"
@@ -92,8 +106,13 @@ object EpubCoverExtractor {
             }
             destDir.mkdirs()
             val out = File(destDir, "$bookId.$ext")
-            zip.getInputStream(entry).use { input ->
-                out.outputStream().use { input.copyTo(it, 64 * 1024) }
+            try {
+                zip.getInputStream(entry).use { input ->
+                    out.outputStream().use { o -> input.copyBoundedTo(o, limits.maxImageBytes) }
+                }
+            } catch (_: Exception) {
+                out.delete()
+                return@use null
             }
             out.absolutePath
         }

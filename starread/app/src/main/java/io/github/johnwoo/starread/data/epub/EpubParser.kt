@@ -1,8 +1,11 @@
 package io.github.johnwoo.starread.data.epub
 
+import io.github.johnwoo.starread.data.ResourceLimits
+import io.github.johnwoo.starread.data.copyBoundedTo
 import org.xmlpull.v1.XmlPullParser
 import org.xmlpull.v1.XmlPullParserFactory
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.util.zip.ZipFile
 
@@ -40,7 +43,14 @@ object EpubParser {
      * @param imagesDir 非空时把 spine 里出现的图片解出到该目录,命名 img_%03d.<ext>;
      *                  为 null 时仅计数不落盘。
      */
-    fun parse(zipFile: File, imagesDir: File?): EpubParseResult {
+    fun parse(zipFile: File, imagesDir: File?): EpubParseResult =
+        parse(zipFile, imagesDir, ResourceLimits.Config.DEFAULT)
+
+    internal fun parse(
+        zipFile: File,
+        imagesDir: File?,
+        limits: ResourceLimits.Config,
+    ): EpubParseResult {
         return ZipFile(zipFile).use { zip ->
             // ---- container.xml → OPF ----
             val container = zip.getEntry("META-INF/container.xml")
@@ -57,6 +67,7 @@ object EpubParser {
                 val parser = newParser(input)
                 var inMetadataTitle = false
                 while (parser.eventType != XmlPullParser.END_DOCUMENT) {
+                    if (parser.depth > limits.maxXmlDepth) throw IOException("OPF 嵌套过深")
                     val event = parser.eventType
                     when {
                         event == XmlPullParser.START_TAG -> when (parser.name) {
@@ -90,7 +101,7 @@ object EpubParser {
                 urlToSpine.putIfAbsent(resolveUrl(opfDir, item.href), i)
             }
 
-            // ---- 正文流 ----
+            // ---- 正文流(累计文本与图片数量设硬上限,防 ZIP Bomb / 图片洪泛) ----
             val text = StringBuilder()
             val spineStart = IntArray(spineEntries.size)
             val imageHrefs = mutableListOf<String>()
@@ -101,7 +112,7 @@ object EpubParser {
                     zip.getEntry(candidate) ?: zip.getEntry(item.href) // 允许 OPF 写相对/绝对两种风格
                 } ?: return@forEachIndexed
                 if (item.mediaType.contains("xhtml") || item.mediaType.contains("html")) {
-                    extractXhtml(zip, entry, text, imageHrefs, url.substringBeforeLast('/', ""))
+                    extractXhtml(zip, entry, text, imageHrefs, url.substringBeforeLast('/', ""), limits)
                 }
                 // 其余类型(图片/CSS/字体)不作为正文
             }
@@ -116,7 +127,9 @@ object EpubParser {
             if (ncxItem != null) {
                 val entry = zip.getEntry(resolveUrl(opfDir, ncxItem.href).removePrefix("/"))
                     ?: zip.getEntry(ncxItem.href)
-                entry?.let { zip.getInputStream(it) }?.use { parseNcx(it, urlToSpine, navMap) }
+                entry?.let { doc ->
+                    zip.getInputStream(doc).use { parseNcx(it, doc.name.substringBeforeLast('/', ""), urlToSpine, navMap, limits) }
+                }
             }
             if (navMap.isEmpty()) {
                 // EPUB3:manifest 里 properties 含 nav 的 XHTML
@@ -127,7 +140,9 @@ object EpubParser {
                 val entry = navItem?.let {
                     zip.getEntry(resolveUrl(opfDir, it.href).removePrefix("/")) ?: zip.getEntry(it.href)
                 }
-                entry?.let { zip.getInputStream(it) }?.use { parseNavXhtml(it, urlToSpine, navMap) }
+                entry?.let { doc ->
+                    zip.getInputStream(doc).use { parseNavXhtml(it, doc.name.substringBeforeLast('/', ""), urlToSpine, navMap, limits) }
+                }
             }
 
             // nav 空 → 按 spine 顺序合成目录(标题取文件名)
@@ -147,8 +162,12 @@ object EpubParser {
                 .sortedBy { it.offset }
                 .distinctBy { it.offset to it.title }
 
-            // ---- 图片落盘 ----
+            // ---- 图片落盘(单图 + 总量 + 数量三重上限,实际读流计数) ----
+            if (imageHrefs.size > limits.maxImageCount) {
+                throw IOException("图片数量超过上限 ${limits.maxImageCount}")
+            }
             var imageCount = 0
+            var imageBytesBudget = limits.maxTotalImageBytes
             if (imagesDir != null) {
                 imagesDir.mkdirs()
                 imageHrefs.forEachIndexed { idx, href ->
@@ -162,11 +181,13 @@ object EpubParser {
                     val ext = href.substringAfterLast('.', "bin").lowercase()
                         .takeIf { it.length in 2..5 && it != entry.name } ?: "bin"
                     val out = File(imagesDir, "img_$candidate.$ext")
-                    // 单图字节上限:防恶意 EPUB 用超大图打满磁盘;失败清理半截文件
+                    // 单图字节上限 + 全书累计预算;失败清理半截文件
                     try {
-                        zip.getInputStream(entry).use { input ->
-                            out.outputStream().use { o -> input.copyBoundedTo(o, MAX_IMAGE_BYTES) }
+                        val limit = minOf(limits.maxImageBytes, imageBytesBudget)
+                        val written = zip.getInputStream(entry).use { input ->
+                            out.outputStream().use { o -> input.copyBoundedTo(o, limit) }
                         }
+                        imageBytesBudget -= written
                     } catch (_: Exception) {
                         out.delete()
                     }
@@ -178,28 +199,6 @@ object EpubParser {
 
             EpubParseResult(bookTitle, squeezed.text, chapters, imageCount)
         }
-    }
-
-    /** 单图解压上限(20MB,与 EpubCoverExtractor 的封面口径一致)。 */
-    internal const val MAX_IMAGE_BYTES = 20L * 1024 * 1024
-
-    /** 带上限的流式拷贝:超过 [limitBytes] 抛 IOException,不写满磁盘。 */
-    internal fun java.io.InputStream.copyBoundedTo(
-        out: java.io.OutputStream,
-        limitBytes: Long,
-    ): Long {
-        val buf = ByteArray(64 * 1024)
-        var total = 0L
-        while (true) {
-            val n = read(buf)
-            if (n < 0) break
-            total += n
-            if (total > limitBytes) {
-                throw java.io.IOException("解压后超过上限 ${limitBytes / 1024 / 1024}MB")
-            }
-            out.write(buf, 0, n)
-        }
-        return total
     }
 
     /** squeezeWithOffsets 的输出:压缩后文本 + 旧坐标→新坐标映射。 */
@@ -310,17 +309,25 @@ object EpubParser {
         out: StringBuilder,
         imageHrefs: MutableList<String>,
         chapterDir: String,
+        limits: ResourceLimits.Config,
     ) {
         var skipDepth = 0
+        var chapterChars = 0L
         zip.getInputStream(entry).use { stream ->
             val parser = newParser(stream)
             while (parser.eventType != XmlPullParser.END_DOCUMENT) {
+                if (parser.depth > limits.maxXmlDepth) {
+                    throw IOException("XHTML 嵌套过深")
+                }
                 when (parser.eventType) {
                     XmlPullParser.START_TAG -> when {
                         SKIP_TAGS.contains(parser.name) -> skipDepth++
                         parser.name == "img" -> {
                             val src = parser.getAttributeValue(null, "src")
                             if (!src.isNullOrBlank() && !src.startsWith("data:")) {
+                                if (imageHrefs.size >= limits.maxImageCount) {
+                                    throw IOException("图片数量超过上限 ${limits.maxImageCount}")
+                                }
                                 // src 相对章节文件所在目录解析;正文流里同步写入占位符
                                 // \uE000N\uE001,渲染层据此切出 IMAGE 段
                                 imageHrefs += resolveUrl(chapterDir, src)
@@ -330,7 +337,16 @@ object EpubParser {
                         }
                         BLOCK_TAGS.contains(parser.name) -> appendLineBreak(out)
                     }
-                    XmlPullParser.TEXT -> if (skipDepth == 0) out.append(parser.text)
+                    XmlPullParser.TEXT -> if (skipDepth == 0) {
+                        val chunk = parser.text ?: ""
+                        chapterChars += chunk.length
+                        if (chapterChars > limits.maxSingleXhtmlChars ||
+                            out.length.toLong() + chunk.length > limits.maxEpubTextChars
+                        ) {
+                            throw IOException("XHTML 解压文本超过上限")
+                        }
+                        out.append(chunk)
+                    }
                     XmlPullParser.END_TAG -> when {
                         SKIP_TAGS.contains(parser.name) -> if (skipDepth > 0) skipDepth--
                         BLOCK_TAGS.contains(parser.name) -> appendLineBreak(out)
@@ -350,14 +366,17 @@ object EpubParser {
 
     private fun parseNcx(
         input: InputStream,
+        baseDir: String,
         urlToSpine: Map<String, Int>,
         out: MutableList<Triple<String, Int, Int>>,
+        limits: ResourceLimits.Config,
     ) {
         var title: String? = null
         var inText = false
         var navDepth = 0 // navPoint 嵌套深度
         val parser = newParser(input)
         while (parser.eventType != XmlPullParser.END_DOCUMENT) {
+            if (parser.depth > limits.maxXmlDepth) throw IOException("NCX 嵌套过深")
             when (parser.eventType) {
                 XmlPullParser.START_TAG -> when (parser.name) {
                     "navPoint" -> navDepth++
@@ -365,7 +384,7 @@ object EpubParser {
                     "content" -> {
                         val src = parser.getAttributeValue(null, "src")
                         if (src != null && title != null) {
-                            resolveChapterSrc(src, urlToSpine)?.let {
+                            resolveChapterSrc(src, baseDir, urlToSpine)?.let {
                                 out += Triple(title!!, it, (navDepth - 1).coerceAtLeast(0))
                             }
                         }
@@ -386,12 +405,15 @@ object EpubParser {
 
     private fun parseNavXhtml(
         input: InputStream,
+        baseDir: String,
         urlToSpine: Map<String, Int>,
         out: MutableList<Triple<String, Int, Int>>,
+        limits: ResourceLimits.Config,
     ) {
         var listDepth = 0 // ol/ul 嵌套深度
         val parser = newParser(input)
         while (parser.eventType != XmlPullParser.END_DOCUMENT) {
+            if (parser.depth > limits.maxXmlDepth) throw IOException("nav 文档嵌套过深")
             when {
                 parser.eventType == XmlPullParser.START_TAG &&
                     (parser.name == "ol" || parser.name == "ul") -> listDepth++
@@ -412,7 +434,7 @@ object EpubParser {
                 }
                 val title = sb.toString().trim()
                 if (!href.isNullOrBlank() && title.isNotEmpty()) {
-                    resolveChapterSrc(href, urlToSpine)?.let {
+                    resolveChapterSrc(href, baseDir, urlToSpine)?.let {
                         out += Triple(title, it, (listDepth - 1).coerceAtLeast(0))
                     }
                 }
@@ -422,15 +444,28 @@ object EpubParser {
         }
     }
 
-    /** nav 里的 href → spine 下标。fragment 丢弃;相对章节路径按 spine URL 前后缀模糊匹配。 */
-    private fun resolveChapterSrc(href: String, urlToSpine: Map<String, Int>): Int? {
+    /**
+     * nav/NCX 里的 href → spine 下标。
+     * 先以目录文档所在目录为基准做严格相对路径解析(消除同名文件歧义),
+     * 严格匹配失败才回退尾段模糊匹配以兼容不规范打包器。
+     */
+    internal fun resolveChapterSrc(
+        href: String,
+        baseDir: String,
+        urlToSpine: Map<String, Int>,
+    ): Int? {
         val clean = href.substringBefore('#')
         if (clean.isBlank()) return null
-        // 目录 href 与 spine href 基准可能不同(nav 常在 Text/ 子目录):取尾段匹配
+        val resolved = resolveUrl(baseDir, clean)
+        urlToSpine[resolved]?.let { return it }
+        val decoded = runCatching { java.net.URLDecoder.decode(resolved, "UTF-8") }.getOrNull()
+        decoded?.let { urlToSpine[it]?.let { idx -> return idx } }
+        urlToSpine["/$resolved"]?.let { return it }
+        // 回退:仅在前缀严格匹配全部失败时使用
         val tail = clean.substringAfterLast('/')
         urlToSpine.forEach { (url, idx) ->
             if (url.endsWith("/$tail") || url == clean || url.endsWith("/$clean")) return idx
         }
-        return urlToSpine[tail] // 文件名直配
+        return urlToSpine[tail]
     }
 }

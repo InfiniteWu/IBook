@@ -17,6 +17,7 @@ android {
         targetSdk = 37
         versionCode = 1
         versionName = "0.1.0"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     buildTypes {
@@ -87,4 +88,10 @@ dependencies {
     testImplementation(libs.junit)
     // JVM 单测用真实 org.json(android.jar 里的是打桩版);仅测试类路径
     testImplementation("org.json:json:20231013")
+    // JVM 单测用真实 XmlPullParser(android.jar 里的是打桩版);纯测试类路径
+    testImplementation("net.sf.kxml:kxml2:2.3.0")
+
+    // 迁移仪器测试(真机/模拟器执行)
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
 }

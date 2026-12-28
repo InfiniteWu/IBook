@@ -3,6 +3,9 @@ package io.github.johnwoo.starread.data.text
 import android.content.Context
 import android.net.Uri
 import dagger.hilt.android.qualifiers.ApplicationContext
+import io.github.johnwoo.starread.data.ResourceLimits
+import io.github.johnwoo.starread.data.copyBoundedTo
+import io.github.johnwoo.starread.data.epub.EpubImageCache
 import io.github.johnwoo.starread.data.epub.EpubParser
 import io.github.johnwoo.starread.encoding.CharsetDetector
 import io.github.johnwoo.starread.encoding.StreamingTextDecoder
@@ -86,13 +89,6 @@ class TextLoader @Inject constructor(
             )
             val out = StringBuilder(DEFAULT_CAPACITY)
             streamingLoad(counted, charset, smartFormat, out)
-            if (counted.bytes > WARN_BYTES) {
-                android.util.Log.w(
-                    "StarRead",
-                    "书本超过 ${WARN_BYTES / (1024 * 1024)}MB(实际 ${counted.bytes / (1024 * 1024)}MB)," +
-                        "超出产品设计边界(≤20MB 级),内存与耗时不保证",
-                )
-            }
             LoadedText(SingleChunkTextContent(out.toString()), result)
         }
     }
@@ -122,19 +118,36 @@ class TextLoader @Inject constructor(
         out.append(proc.finish())
     }
 
-    /** EPUB:缓存 zip → 解析回流文本/目录 → 图片落盘(filesDir/epub/<hash>)。 */
+    /** EPUB:缓存 zip(顺带算 size+CRC32 内容指纹)→ 解析文本/目录 → 图片落盘(版本化目录)。 */
     suspend fun loadEpub(uri: Uri): LoadedEpub = withContext(Dispatchers.IO) {
         val hash = uriStableName(uri.toString())
-        val imageDir = File(context.filesDir, "epub/$hash")
         val tmp = File(context.cacheDir, "epub_$hash.zip")
         try {
+            val crc = java.util.zip.CRC32()
+            var size = 0L
             try {
                 context.contentResolver.openInputStream(uri)?.use { input ->
-                    tmp.outputStream().use { input.copyTo(it) }
+                    tmp.outputStream().use { out ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            size += n
+                            if (size > ResourceLimits.MAX_EPUB_BYTES) {
+                                throw IOException("EPUB 超过 ${ResourceLimits.MAX_EPUB_BYTES / 1024 / 1024}MB 上限")
+                            }
+                            crc.update(buf, 0, n)
+                            out.write(buf, 0, n)
+                        }
+                    }
                 } ?: throw IOException("无法打开文件")
             } catch (e: SecurityException) {
                 throw IOException("文件授权已失效,请重新导入", e)
             }
+            val uriStr = uri.toString()
+            val dirName = EpubImageCache.dirName(uriStr, size, crc.value)
+            EpubImageCache.prune(context, uriStr, dirName)
+            val imageDir = File(context.filesDir, "epub/$dirName")
             val result = EpubParser.parse(tmp, imageDir)
             LoadedEpub(result.text, result.chapters, if (result.imageCount > 0) imageDir else null)
         } finally {
@@ -149,25 +162,36 @@ class TextLoader @Inject constructor(
         /** 初始容量:SAF 无总长可外推,取小值靠倍增(见类注释;倍增拷贝总量 ≈2×终值)。 */
         const val DEFAULT_CAPACITY = 1 shl 16
 
-        /** 产品边界告警线:≤20MB 级超长篇;32MB 起视为超界,仅日志不打断。 */
-        const val WARN_BYTES = 32L * 1024 * 1024
     }
 }
 
-/** 只计数不缓冲的透传流(产品边界告警用)。 */
-private class CountingStream(private val inner: java.io.InputStream) : FilterInputStream(inner) {
+/**
+ * 只计数不缓冲的透传流,同时在**实际读流**上执行 TXT 硬上限(32MB)。
+ * 超限直接抛 IOException(不返回超限数据),由导入/阅读页统一提示。
+ */
+private class CountingStream(
+    private val inner: java.io.InputStream,
+    private val limitBytes: Long = ResourceLimits.MAX_TXT_BYTES,
+) : FilterInputStream(inner) {
     var bytes: Long = 0
         private set
 
+    private fun charge(n: Int) {
+        if (bytes + n > limitBytes) {
+            throw IOException("文件超过 ${limitBytes / 1024 / 1024}MB 上限")
+        }
+        bytes += n
+    }
+
     override fun read(): Int {
         val r = inner.read()
-        if (r >= 0) bytes++
+        if (r >= 0) charge(1)
         return r
     }
 
     override fun read(b: ByteArray, off: Int, len: Int): Int {
         val n = inner.read(b, off, len)
-        if (n > 0) bytes += n
+        if (n > 0) charge(n)
         return n
     }
 }

@@ -7,15 +7,19 @@ import android.provider.OpenableColumns
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
+import androidx.room.withTransaction
 import dagger.hilt.android.qualifiers.ApplicationContext
+import io.github.johnwoo.starread.data.ResourceLimits
 import io.github.johnwoo.starread.data.db.BookDao
+import io.github.johnwoo.starread.data.db.StarReadDatabase
 import io.github.johnwoo.starread.data.db.TocDao
+import io.github.johnwoo.starread.data.readTextBounded
 import io.github.johnwoo.starread.data.entity.Book
 import io.github.johnwoo.starread.data.entity.TocEntry
 import io.github.johnwoo.starread.data.epub.EpubCoverExtractor
+import io.github.johnwoo.starread.data.epub.EpubImageCache
 import io.github.johnwoo.starread.data.text.TextLoader
 import io.github.johnwoo.starread.data.text.TocGenerator
-import io.github.johnwoo.starread.data.text.uriStableName
 import io.github.johnwoo.starread.data.transfer.LanTransferServer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -31,6 +35,7 @@ import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.concurrent.CancellationException
 import kotlin.coroutines.coroutineContext
 import javax.inject.Inject
@@ -43,6 +48,8 @@ class HomeViewModel @Inject constructor(
     @ApplicationContext private val context: Context,
     private val bookDao: BookDao,
     private val tocDao: TocDao,
+    private val database: StarReadDatabase,
+    private val bookmarkDao: io.github.johnwoo.starread.data.db.BookmarkDao,
     private val textLoader: TextLoader,
     private val tocGenerator: TocGenerator,
     private val backupManager: io.github.johnwoo.starread.data.backup.BackupManager,
@@ -136,7 +143,7 @@ class HomeViewModel @Inject constructor(
         viewModelScope.launch {
             runCatching {
                 val json = context.contentResolver.openInputStream(source)?.use {
-                    it.readBytes().toString(Charsets.UTF_8)
+                    it.readTextBounded(ResourceLimits.MAX_BACKUP_BYTES)
                 } ?: error("无法读取备份文件")
                 backupManager.import(json)
             }.onSuccess { n ->
@@ -149,8 +156,35 @@ class HomeViewModel @Inject constructor(
 
     // ---------- 失效 URI 重授权 ----------
 
+    /**
+     * 启动书架时懒校验 SAF 持久授权:授权被系统回收(重装/恢复备份等)后自动置 uriValid=false,
+     * 书架显示「!」并给出重授权入口,避免点开才报「文件授权已失效」却无处可修。
+     */
+    fun validatePermissions() {
+        viewModelScope.launch(Dispatchers.IO) {
+            bookDao.getAll()
+                .filter { it.uri.startsWith("content://") && it.uriValid }
+                .forEach { book ->
+                    val readable = runCatching {
+                        context.contentResolver.openInputStream(Uri.parse(book.uri))?.use { it.read() } != null
+                    }.getOrDefault(false)
+                    if (!readable) bookDao.setUriValid(book.id, false)
+                }
+        }
+    }
+
+    /** 失效书目重授权:校验文件身份、明确记录持久授权结果、合并时保留进度/目录/书签。 */
     fun reauthorize(uri: Uri, bookId: Long) {
         viewModelScope.launch {
+            val book = bookDao.getById(bookId) ?: return@launch
+            // 备份恢复条目为 pending://<uuid>,允许任意文件;正常书目必须选回原文件,
+            // 防止把进度/书签绑定到另一本书上
+            if (!book.uri.startsWith("pending://") &&
+                Uri.parse(book.uri).toDedupKey() != uri.toDedupKey()
+            ) {
+                _notice.value = "所选文件与本书不符,请重新选择原文件"
+                return@launch
+            }
             // 先在主线程外探活,再回主线程持久化授权
             val readable = withContext(Dispatchers.IO) {
                 runCatching { context.contentResolver.openInputStream(uri)?.use { it.read() } != null }
@@ -161,19 +195,51 @@ class HomeViewModel @Inject constructor(
                 return@launch
             }
             val newUriStr = uri.toString()
-            if (bookDao.countByUriExcluding(newUriStr, bookId) > 0) {
-                // 恢复备份后选择了已存在的原文件:合并,直接删掉多余条目
-                bookDao.deleteById(bookId)
-                _notice.value = "书架中已有相同文件,已合并"
-                return@launch
-            }
-            runCatching {
+            val persisted = runCatching {
                 context.contentResolver.takePersistableUriPermission(
                     uri, Intent.FLAG_GRANT_READ_URI_PERMISSION,
                 )
+                true
+            }.getOrDefault(false)
+            val existing = bookDao.getByUri(newUriStr)
+            if (existing != null && existing.id != bookId) {
+                mergeIntoExisting(book, existing)
+                _notice.value = "书架中已有相同文件,已合并进度/目录/书签"
+            } else {
+                bookDao.reauthorize(bookId, newUriStr)
+                _notice.value = if (persisted || !newUriStr.startsWith("content://")) {
+                    "已重新授权"
+                } else {
+                    "已重新授权,但系统未授予持久权限,重启后可能再次失效"
+                }
             }
-            bookDao.reauthorize(bookId, newUriStr)
-            _notice.value = "已重新授权"
+        }
+    }
+
+    /**
+     * 重授权撞上已有书目时不丢数据:把待恢复书的进度(取较新者)、目录/书签(目标缺失时)
+     * 与封面迁移到已有书,再单事务删除重复条目。
+     */
+    private suspend fun mergeIntoExisting(src: Book, target: Book) {
+        val merged = if ((src.lastReadAt ?: 0L) > (target.lastReadAt ?: 0L)) {
+            target.copy(
+                lastReadAt = src.lastReadAt,
+                lastCharOffset = src.lastCharOffset,
+                progressPercent = src.progressPercent,
+            )
+        } else target
+        val srcCover = src.coverPath?.let { File(it) }
+        val targetCoverPath = if (merged.coverPath == null && srcCover?.isFile == true) {
+            val ext = srcCover.extension.ifBlank { "jpg" }
+            val dest = File(coversDir, "${merged.id}.$ext")
+            runCatching { srcCover.copyTo(dest, overwrite = true) }.getOrNull()?.absolutePath
+        } else merged.coverPath
+        database.withTransaction {
+            bookDao.update(merged.copy(coverPath = targetCoverPath))
+            val targetHasToc = tocDao.getForBook(merged.id).isNotEmpty()
+            if (!targetHasToc) bookDao.moveToc(src.id, merged.id)
+            if (bookmarkDao.countForBook(merged.id) == 0) bookDao.moveBookmarks(src.id, merged.id)
+            bookDao.deleteById(src.id)
         }
     }
 
@@ -232,10 +298,8 @@ class HomeViewModel @Inject constructor(
                 coversDir.listFiles { f -> ids.any { f.name.startsWith("$it.") } }
                     ?.forEach { it.delete() }
                 books.forEach { book ->
-                    // EPUB 图片缓存(filesDir/epub/<uri 稳定哈希>)
-                    runCatching {
-                        java.io.File(context.filesDir, "epub/${uriStableName(book.uri)}").deleteRecursively()
-                    }
+                    // EPUB 图片缓存(filesDir/epub/<uri 哈希>_<内容指纹>,含历史版本)
+                    runCatching { EpubImageCache.deleteForUri(context, book.uri) }
                     // 局域网传书的源文件:仅删 canonical 路径确在执行目录 incoming/ 之下的,
                     // SAF 授权文件与其它路径一律不碰
                     fileUnderUriIn(book.uri, incomingDir)?.delete()
@@ -262,6 +326,7 @@ class HomeViewModel @Inject constructor(
     }
 
     init {
+        validatePermissions()
         // 历史 EPUB 补提封面(新导入的在 doImport 里边解析边提)
         viewModelScope.launch { backfillCovers() }
     }

@@ -1,6 +1,6 @@
 package io.github.johnwoo.starread.data.epub
 
-import io.github.johnwoo.starread.data.epub.EpubParser.copyBoundedTo
+import io.github.johnwoo.starread.data.copyBoundedTo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail

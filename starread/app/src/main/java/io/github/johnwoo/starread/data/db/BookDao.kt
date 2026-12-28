@@ -29,6 +29,9 @@ interface BookDao {
     @Query("SELECT * FROM books WHERE id = :id")
     suspend fun getById(id: Long): Book?
 
+    @Query("SELECT * FROM books WHERE uri = :uri LIMIT 1")
+    suspend fun getByUri(uri: String): Book?
+
     @Query("SELECT * FROM books WHERE id IN (:ids)")
     suspend fun getByIds(ids: List<Long>): List<Book>
 
@@ -67,6 +70,13 @@ interface BookDao {
 
     @Query("UPDATE books SET uriValid = :valid WHERE id = :id")
     suspend fun setUriValid(id: Long, valid: Boolean)
+
+    /** 重授权合并:把旧书的书签/目录整体迁移到目标书(由 FK CASCADE 清理旧书余项)。 */
+    @Query("UPDATE bookmarks SET bookId = :toId WHERE bookId = :fromId")
+    suspend fun moveBookmarks(fromId: Long, toId: Long)
+
+    @Query("UPDATE toc_entries SET bookId = :toId WHERE bookId = :fromId")
+    suspend fun moveToc(fromId: Long, toId: Long)
 
     @Query("UPDATE books SET smartFormat = :enabled WHERE id = :id")
     suspend fun setSmartFormat(id: Long, enabled: Boolean)

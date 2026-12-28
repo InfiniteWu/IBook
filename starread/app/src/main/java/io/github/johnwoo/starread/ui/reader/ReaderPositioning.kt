@@ -1,9 +1,28 @@
 package io.github.johnwoo.starread.ui.reader
 
+import io.github.johnwoo.starread.data.entity.TocEntry
+
 /**
- * 章节位置(含虚拟「正文开头」)。纯数据,定位解算与 UI 共用。
+ * 章节位置(含无目录时的虚拟「正文开头」)。纯数据,定位解算与 UI 共用。
  */
 data class ChapterPos(val title: String, val start: Long, val level: Int = 0)
+
+/**
+ * DB 目录 → 阅读章节列表。
+ *
+ * 无目录时合成「正文开头」(0 起);有目录时首章起点归零,把前置题名/版权页并入首章,
+ * 避免出现只有一页的「正文开头」短章(2026-12-28 真机事故)。
+ * 跨章翻页由 ReaderViewModel 的前后哨兵页协调按需加载相邻章,不预计算其他章页数。
+ */
+internal fun buildReaderChapters(entries: List<TocEntry>): List<ChapterPos> = buildList {
+    if (entries.isEmpty()) {
+        add(ChapterPos("正文开头", 0))
+        return@buildList
+    }
+    entries.forEachIndexed { i, e ->
+        add(ChapterPos(e.title, if (i == 0) 0L else e.charOffset, e.level))
+    }
+}
 
 /**
  * 阅读定位解算:章节 / 页 / 字符偏移 / 百分比之间的换算。

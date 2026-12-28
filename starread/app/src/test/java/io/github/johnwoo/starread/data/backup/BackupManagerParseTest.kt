@@ -119,4 +119,45 @@ class BackupManagerParseTest {
         assertEquals("书签", r.bookmarks[0].label)
         assertEquals(0.25f, r.bookmarks[0].percent, 1e-6f)
     }
+
+    @Test
+    fun `invalid format is rejected`() {
+        val json = bookJson { put("format", "pdf") }
+        assertThrows(IllegalArgumentException::class.java) { parseBackup(json) }
+    }
+
+    @Test
+    fun `toc ord is normalized and level and field lengths are clamped`() {
+        val json = JSONObject()
+            .put("version", 1)
+            .put(
+                "books", JSONArray().put(
+                    JSONObject()
+                        .put("title", "长".repeat(500))
+                        .put("format", "TXT")
+                        .put("lastCharOffset", Long.MAX_VALUE)
+                        .put(
+                            "toc", JSONArray()
+                                .put(JSONObject().put("title", "A").put("ord", 7).put("level", 999))
+                                .put(JSONObject().put("title", "B").put("ord", 7).put("level", -3)),
+                        ),
+                ),
+            )
+            .toString()
+        val r = parseBackup(json)[0]
+        assertEquals(300, r.title.length)
+        assertEquals("txt", r.format)
+        assertEquals(Int.MAX_VALUE.toLong(), r.lastCharOffset)
+        assertEquals(listOf(0, 1), r.toc.map { it.ord })
+        assertEquals(listOf(16, 0), r.toc.map { it.level })
+    }
+
+    @Test
+    fun `excessive entry counts are rejected`() {
+        val manyToc = JSONArray().apply {
+            repeat(10_001) { put(JSONObject().put("title", "c").put("charOffset", 0)) }
+        }
+        val json = bookJson { put("toc", manyToc) }
+        assertThrows(IllegalArgumentException::class.java) { parseBackup(json) }
+    }
 }

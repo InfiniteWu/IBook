@@ -116,7 +116,10 @@ fun ReaderScreen(
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             when (event) {
                 androidx.lifecycle.Lifecycle.Event.ON_START -> viewModel.startSession()
-                androidx.lifecycle.Lifecycle.Event.ON_STOP -> viewModel.pauseSession()
+                androidx.lifecycle.Lifecycle.Event.ON_STOP -> {
+                    viewModel.pauseSession()
+                    viewModel.flushProgress()
+                }
                 else -> Unit
             }
         }
@@ -124,6 +127,7 @@ fun ReaderScreen(
         onDispose {
             statsLifecycleOwner.lifecycle.removeObserver(observer)
             viewModel.pauseSession()
+            viewModel.flushProgress()
         }
     }
 
@@ -223,8 +227,9 @@ fun ReaderScreen(
     }
 
     val pageCount = state.pageCount
-    // 提升到此处以便正文手势检测器引用(章边界翻页)
-    val pagerState = rememberPagerState(pageCount = { pageCount })
+    // 章内页 + 前后各一个哨兵页:哨兵落位时由 VM 协调按需加载上一/下一章
+    val pagerPageCount = pageCount + 2
+    val pagerState = rememberPagerState(pageCount = { pagerPageCount })
 
     // 纸质底色(护眼):米黄/豆绿;FOLLOW 跟随系统主题
     // CARP-Contrast:豆绿由灰绿 #DCE7D2 调淡为柔薄荷 #EDF4E6,拉远与字色的硬对比
@@ -283,8 +288,8 @@ fun ReaderScreen(
                     .fillMaxSize()
                     // 被动监听手势(不消费事件,pager 滑动不受影响):
                     // 按下未拖动抬起 = 切换工具栏显隐(边缘 20% 不响应)。
-                    // (章边界滑动跳章已按产品决定移除:翻页严格限于章内,
-                    //  左右滑只翻上/下一页,不再劫持为上一章/下一章)
+                    // 翻页恒进下一页:章内正常翻页,章末由前后哨兵页协调按需加载相邻章,
+                    // 不跳过本章剩余页、不把横滑劫持为「跳章」。
                     .pointerInput(Unit) {
                         val slop = viewConfiguration.touchSlop
                         awaitEachGesture {
@@ -305,17 +310,18 @@ fun ReaderScreen(
                         }
                     },
             ) {
-                // VM → pager(外部跳转)
+                // VM → pager(外部跳转:目录/书签/跨章协调后的落位,始终落在章内真实页 1..pageCount)
                 LaunchedEffect(state.chapterIndex, state.pageIndex) {
-                    val target = state.pageIndex.coerceIn(0, (pagerState.pageCount - 1).coerceAtLeast(0))
+                    val target = (state.pageIndex + 1).coerceIn(0, (pagerState.pageCount - 1).coerceAtLeast(0))
                     if (pagerState.currentPage != target) {
                         pagerState.scrollToPage(target)
                     }
                 }
-                // 耳机线控 → pager
+                // 耳机线控 → pager(到达哨兵页时同样由 VM 协调跨章)
                 LaunchedEffect(pagerState) {
                     viewModel.pageCommands.collect { delta ->
-                        val target = (pagerState.currentPage + delta).coerceIn(0, maxOf(0, pageCount - 1))
+                        val target = (pagerState.currentPage + delta)
+                            .coerceIn(0, (pagerState.pageCount - 1).coerceAtLeast(0))
                         if (target != pagerState.currentPage) pagerState.scrollToPage(target)
                     }
                 }
@@ -352,8 +358,15 @@ fun ReaderScreen(
                 //  程序化 scrollToPage 途中 currentPage 会连续变化并回写 VM,
                 //  与 jumpTo 的状态更新形成竞态,可能把进度打回旧页)
                 LaunchedEffect(pagerState) {
-                    snapshotFlow { pagerState.settledPage }
-                        .collect { viewModel.onPageSelected(it) }
+                    snapshotFlow { pagerState.settledPage }.collect { page ->
+                        val before = viewModel.state.value.chapterIndex to viewModel.state.value.pageIndex
+                        viewModel.onPagerPageSelected(page)
+                        val after = viewModel.state.value.chapterIndex to viewModel.state.value.pageIndex
+                        // 全书首/末页没有相邻章:从哨兵弹回章内真实页,避免多出一张重复空翻页
+                        if (after == before && (page == 0 || page == pagerPageCount - 1)) {
+                            pagerState.scrollToPage(if (page == 0) 1 else pagerPageCount - 2)
+                        }
+                    }
                 }
             }
 
@@ -653,7 +666,7 @@ private fun SettingsSheet(
                     )
                 }
                 Text(
-                    "仅对新导入的书籍生效;在架书籍保持导入时的排版,避免坐标系错位",
+                    "作为新书默认排版,并立即重排当前 TXT 的目录/书签/阅读位置;EPUB 不受影响",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

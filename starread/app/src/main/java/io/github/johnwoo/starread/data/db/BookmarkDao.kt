@@ -15,6 +15,9 @@ interface BookmarkDao {
     @Query("SELECT * FROM bookmarks WHERE bookId = :bookId ORDER BY charOffset")
     suspend fun getForBook(bookId: Long): List<Bookmark>
 
+    @Query("SELECT COUNT(*) FROM bookmarks WHERE bookId = :bookId")
+    suspend fun countForBook(bookId: Long): Int
+
     @Insert
     suspend fun insert(bookmark: Bookmark): Long
 

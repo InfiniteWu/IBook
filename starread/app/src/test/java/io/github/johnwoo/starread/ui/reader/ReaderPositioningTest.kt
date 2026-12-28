@@ -1,5 +1,6 @@
 package io.github.johnwoo.starread.ui.reader
 
+import io.github.johnwoo.starread.data.entity.TocEntry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -33,6 +34,32 @@ class ReaderPositioningTest {
         assertEquals(pos.charOffset, anchor)
         val again = p.positionFor(anchor, charsPerPage = 120)!!
         assertEquals(pos, again)
+    }
+
+    @Test
+    fun `first chapter absorbs front matter so paging is never trapped in one-page stub`() {
+        // 回归:EPUB 首章目录偏移 77(前置题名页),旧版合成 77 字「正文开头」1 页短章,
+        // 严格章内翻页时用户困在第一页无法进入第一章
+        val entries = listOf(
+            TocEntry(bookId = 1, title = "第1章", charOffset = 77, ord = 0),
+            TocEntry(bookId = 1, title = "第2章", charOffset = 2341, ord = 1),
+        )
+        val chapters = buildReaderChapters(entries)
+        assertEquals(2, chapters.size)
+        assertEquals("第1章", chapters[0].title)
+        assertEquals(0L, chapters[0].start)
+        assertEquals(2341L, chapters[1].start)
+        val p = ReaderPositioning(chapters, 5000)
+        assertTrue(p.pagesInChapter(0, charsPerPage = 200) >= 10)
+        assertEquals(0, p.positionFor(0, 200)!!.chapterIndex)
+    }
+
+    @Test
+    fun `empty toc yields virtual opening chapter`() {
+        val chapters = buildReaderChapters(emptyList())
+        assertEquals(1, chapters.size)
+        assertEquals("正文开头", chapters[0].title)
+        assertEquals(0L, chapters[0].start)
     }
 
     @Test

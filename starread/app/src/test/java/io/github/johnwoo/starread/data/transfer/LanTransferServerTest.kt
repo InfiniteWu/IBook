@@ -5,6 +5,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -12,6 +13,8 @@ import java.io.File
 import java.net.Socket
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -214,6 +217,60 @@ class LanTransferServerTest {
             // 服务器仍存活:正常请求照常服务
             val alive = request(r.port, "GET /?t=${r.token} HTTP/1.1\r\nHost: x\r\n\r\n")
             assertEquals(200, statusOf(alive))
+        } finally {
+            r.server.stop()
+        }
+    }
+
+    @Test
+    fun `bounded executor has finite queue and rejects overflow`() {
+        val exec = LanTransferServer.newBoundedExecutor()
+        try {
+            assertEquals(6, exec.corePoolSize)
+            assertEquals(6, exec.maximumPoolSize)
+            assertEquals(12, exec.queue.remainingCapacity())
+            val gate = CountDownLatch(1)
+            val started = CountDownLatch(6)
+            // 6 个 worker 占满 + 12 个排队 = 18,第 19 个必须被 AbortPolicy 拒绝
+            repeat(18) {
+                exec.execute {
+                    started.countDown()
+                    gate.await()
+                }
+            }
+            assertTrue(started.await(2, TimeUnit.SECONDS))
+            try {
+                exec.execute {}
+                fail("expected RejectedExecutionException when queue is full")
+            } catch (_: RejectedExecutionException) {
+                // expected
+            }
+            gate.countDown()
+        } finally {
+            exec.shutdownNow()
+        }
+    }
+
+    @Test
+    fun `connection flood is rejected and server stays responsive`() {
+        val r = startServer()
+        try {
+            // 6 worker + 12 队列只容纳 18 个空闲连接,其余连接应被立即关闭
+            val idle = (0 until 23).map {
+                Socket("127.0.0.1", r.port).apply { soTimeout = 1_500 }
+            }
+            Thread.sleep(400)
+            val closed = idle.count { s ->
+                try {
+                    s.getInputStream().read() == -1
+                } catch (_: Exception) {
+                    true
+                }
+            }
+            assertTrue("expected excess connections to be closed, got $closed", closed >= 1)
+            idle.forEach { runCatching { it.close() } }
+            Thread.sleep(200)
+            assertEquals(200, statusOf(request(r.port, "GET /?t=${r.token} HTTP/1.1\r\nHost: x\r\n\r\n")))
         } finally {
             r.server.stop()
         }

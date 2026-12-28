@@ -7,19 +7,24 @@ import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
+import io.github.johnwoo.starread.data.ResourceLimits
 import java.security.MessageDigest
 import java.security.SecureRandom
-import java.util.concurrent.Executors
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 /**
  * 局域网传书:零依赖的极简 HTTP 服务(仅监听局域网,零外联、零采集)。
  *
  * - GET  /?t=<token>  → 上传页(token 为 [start] 时随机生成,缺失或错误一律 403)
- * - PUT  /upload/{文件名}?t=<token>(或 X-Upload-Token 头)→ 原始字节流上传(仅 .txt/.epub,上限 128MB)
+ * - PUT  /upload/{文件名}?t=<token>(或 X-Upload-Token 头)→ 原始字节流上传(仅 .txt/.epub,上限 100MB)
  * - 其余路径一律 404。
  *
  * 防护:随机 token 鉴权(常量时间比较)、请求行/请求头数量上限、上传大小上限、
- * 有界 worker 线程池、去重落盘原子占位(并发上传不互相覆盖)。
+ * 真正有界 worker 线程池(fixed 池 + 有界队列 + 拒绝即关 Socket)、去重落盘原子占位。
  *
  * 仅在 [start] 后运行;[stop]、页面销毁或进程被杀即停。
  * 不申请任何额外权限(仅复用 Manifest 已声明的 INTERNET)。
@@ -30,7 +35,10 @@ class LanTransferServer(
     private val onFileReceived: (File) -> Unit,
 ) {
     private var serverSocket: ServerSocket? = null
-    private var pool: java.util.concurrent.ExecutorService? = null
+    private var pool: ThreadPoolExecutor? = null
+
+    /** 已 accept、尚未关闭的连接(含排队与处理中),stop() 时逐一关闭防 FD 泄漏。 */
+    private val activeClients = ConcurrentHashMap.newKeySet<Socket>()
 
     @Volatile
     private var running = false
@@ -56,16 +64,22 @@ class LanTransferServer(
             throw IllegalStateException("端口绑定失败:${e.message}", e)
         }
         serverSocket = ss
-        val exec = Executors.newFixedThreadPool(MAX_WORKER_THREADS) { r ->
-            Thread(r, "lan-transfer").apply { isDaemon = true }
-        }
+        val exec = newBoundedExecutor()
         pool = exec
         running = true
         Thread(
             {
                 while (running) {
                     val client = runCatching { ss.accept() }.getOrNull() ?: break
-                    exec.execute { handleClient(client) }
+                    activeClients.add(client)
+                    val task = ClientTask(client) { handleClient(client) }
+                    try {
+                        exec.execute(task)
+                    } catch (_: RejectedExecutionException) {
+                        // 队列已满:立即拒绝并关闭 Socket,不允许排队中的连接无限堆积
+                        activeClients.remove(client)
+                        runCatching { client.close() }
+                    }
                 }
             },
             "lan-transfer-accept",
@@ -76,13 +90,29 @@ class LanTransferServer(
     fun stop() {
         running = false
         runCatching { serverSocket?.close() }
-        pool?.shutdownNow()
+        // shutdownNow 返回尚未开始的排队任务;连同活跃连接一并关闭,避免 Socket/FD 泄漏
+        pool?.shutdownNow()?.forEach { task ->
+            if (task is ClientTask) {
+                activeClients.remove(task.client)
+                runCatching { task.client.close() }
+            }
+        }
+        activeClients.forEach { client -> runCatching { client.close() } }
+        activeClients.clear()
         serverSocket = null
         pool = null
     }
 
+    /** 携带所属 Socket 的任务:队列被拒或服务停止时可立即关闭连接。 */
+    private class ClientTask(
+        val client: Socket,
+        private val body: () -> Unit,
+    ) : Runnable {
+        override fun run() = body()
+    }
+
     private fun handleClient(client: Socket) {
-        runCatching {
+        try {
             client.use { socket ->
                 socket.soTimeout = SOCKET_TIMEOUT_MS
                 val input = socket.getInputStream()
@@ -163,6 +193,8 @@ class LanTransferServer(
                     else -> respond(socket, 404, "text/plain", "not found")
                 }
             }
+        } finally {
+            activeClients.remove(client)
         }
     }
 
@@ -219,11 +251,23 @@ class LanTransferServer(
     }
 
     companion object {
-        const val MAX_UPLOAD_BYTES = 128L * 1024 * 1024
+        val MAX_UPLOAD_BYTES = ResourceLimits.MAX_UPLOAD_BYTES
         private const val SOCKET_TIMEOUT_MS = 120_000
 
-        /** worker 线程上限:连接洪泛不再无限膨胀线程;超出的连接在任务队列排队,由 soTimeout 自然释放。 */
+        /** worker 线程上限与等待队列上限:超出即在 accept 处拒绝并立即关闭 Socket。 */
         private const val MAX_WORKER_THREADS = 6
+        private const val MAX_PENDING_CONNECTIONS = 12
+
+        /** 真正有界的执行器:固定 worker + ArrayBlockingQueue + AbortPolicy。 */
+        internal fun newBoundedExecutor(): ThreadPoolExecutor = ThreadPoolExecutor(
+            MAX_WORKER_THREADS,
+            MAX_WORKER_THREADS,
+            0L,
+            TimeUnit.MILLISECONDS,
+            ArrayBlockingQueue(MAX_PENDING_CONNECTIONS),
+            { r -> Thread(r, "lan-transfer").apply { isDaemon = true } },
+            ThreadPoolExecutor.AbortPolicy(),
+        )
 
         /** 单行(请求行/请求头)长度上限:防超长行打爆内存。 */
         private const val MAX_REQUEST_LINE_CHARS = 8 * 1024
