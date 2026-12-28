@@ -147,11 +147,8 @@ class HomeViewModel @Inject constructor(
     fun reauthorize(uri: Uri, bookId: Long) {
         viewModelScope.launch {
             val book = bookDao.getById(bookId) ?: return@launch
-            // 备份恢复条目为 pending://<uuid>,允许任意文件;正常书目必须选回原文件,
-            // 防止把进度/书签绑定到另一本书上
-            if (!book.uri.startsWith("pending://") &&
-                Uri.parse(book.uri).toDedupKey() != uri.toDedupKey()
-            ) {
+            // 必须选回原文件,防止把进度/书签绑定到另一本书上
+            if (Uri.parse(book.uri).toDedupKey() != uri.toDedupKey()) {
                 _notice.value = "所选文件与本书不符,请重新选择原文件"
                 return@launch
             }

@@ -7,6 +7,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -40,7 +41,9 @@ internal fun ChapterPager(
 ) {
     val pagerPageCount = (pageCount + 2).coerceAtLeast(2)
     val pagerState = rememberPagerState(pageCount = { pagerPageCount })
-    var pendingTarget by mutableIntStateOf(-1)
+    // 锁必须跨重组存活:目标页要撑过 pagerState 重定位的整个异步过程,
+    // 漏掉 remember 会让每次重组都重置为 -1,锁形同虚设
+    var pendingTarget by remember { mutableIntStateOf(-1) }
 
     // LaunchedEffect(pagerState) 不会随参数重启;用 rememberUpdatedState 让收集器
     // 始终读到最新的页数与回调,避免跨章后仍按旧章 pageCount 判定哨兵/内页。

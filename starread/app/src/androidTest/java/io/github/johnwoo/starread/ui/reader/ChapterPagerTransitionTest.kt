@@ -16,6 +16,7 @@ import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.swipeRight
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -189,5 +190,26 @@ class ChapterPagerTransitionTest {
         // 落位后翻页:应进入下一章,而不是被目录定位吞掉
         swipeNext()
         awaitState(h, 2, 0)
+    }
+
+    @Test
+    fun simultaneousTocJumpAndSwipeNeverCorruptsState() {
+        val h = Harness(intArrayOf(12, 1, 8))
+        launch(h)
+        repeat(5) {
+            // 同帧竞态:目录跳转与翻页手势同时发生,不等重定位收敛。
+            // 手势可能被重定位动画吸收,也可能在落位后立即生效——两种都合法,
+            // 但不变量必须成立:落点只能是短章本身或其后一章,且页码合法,不得跳过短章。
+            rule.runOnUiThread { h.jump(1, 0) }
+            rule.onNodeWithTag("pager").performTouchInput { swipeLeft() }
+            rule.waitForIdle()
+            val (c, p) = rule.runOnUiThread { h.chapter to h.page }
+            assertTrue("落点章非法: $c", c in 1..2)
+            assertEquals("落点页非法: $p", 0, p)
+            // 复位,准备下一轮
+            rule.runOnUiThread { h.jump(0, 0) }
+            rule.waitForIdle()
+            awaitState(h, 0, 0)
+        }
     }
 }
