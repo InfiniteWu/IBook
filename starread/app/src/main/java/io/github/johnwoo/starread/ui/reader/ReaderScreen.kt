@@ -25,8 +25,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.layout.safeDrawingPadding
-import androidx.compose.foundation.pager.HorizontalPager
-import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 
@@ -42,20 +40,16 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.ui.text.font.FontWeight
@@ -69,7 +63,10 @@ import io.github.johnwoo.starread.data.settings.AppSettings
 import io.github.johnwoo.starread.data.settings.ThemeMode
 import androidx.compose.ui.text.rememberTextMeasurer
 
-private const val H_PADDING_DP = 24f
+internal const val H_PADDING_DP = 24f
+
+/** 图片上下留白(dp,每侧):分页预留(PageLayoutConfig.imagePaddingPx)与渲染(PageView)同值。 */
+private val IMAGE_PADDING_DP = 8
 
 // 底栏为纯 overlay 悬浮层:不参与布局、不影响分页预算。工具栏召唤/隐藏
 // 时正文零重排、零重分页(2026-12-25 Note 8 卡顿实测:任何「显隐联动预留」
@@ -85,6 +82,7 @@ fun ReaderScreen(
     val state by viewModel.state.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val sessionSeconds by viewModel.sessionSeconds.collectAsStateWithLifecycle()
+    val window by viewModel.window.collectAsStateWithLifecycle()
 
     // 返回键 = 弹出本次阅读时长汇总,确认后回书架
     var showSessionSummary by remember { mutableStateOf(false) }
@@ -226,8 +224,6 @@ fun ReaderScreen(
         return
     }
 
-    val pageCount = state.pageCount
-
     // 纸质底色(护眼):米黄/豆绿;FOLLOW 跟随系统主题
     // CARP-Contrast:豆绿由灰绿 #DCE7D2 调淡为柔薄荷 #EDF4E6,拉远与字色的硬对比
     val paperBg = when (settings.paperTint) {
@@ -247,32 +243,37 @@ fun ReaderScreen(
             .then(paperBg?.let { Modifier.background(it) } ?: Modifier)
             .safeDrawingPadding(),
     ) {
-        // 版式度量:px + 字号/行距注入 VM,由真实测量引擎生成分页断点
+        // 版式度量:px + 字号/行距注入 VM,由流式分页核心生成页面(改造方案阶段 2)
         val density = LocalDensity.current
         // 正文预算恒为全高:底栏纯 overlay 不占预算(见文件头注释)。
         val usableWidthPx = with(density) { (maxWidth - (H_PADDING_DP * 2).dp).toPx() }
         val usableHeightPx = with(density) { maxHeight.toPx() }
-        val pageMetrics = remember(usableWidthPx, usableHeightPx, settings, density.fontScale) {
-            PageMetrics(
+        val layoutMetrics = remember(usableWidthPx, usableHeightPx, settings, density.fontScale) {
+            ReaderLayoutMetrics(
                 widthPx = usableWidthPx,
                 heightPx = usableHeightPx,
-                // sp→px 由 Density 换算(自动含系统 fontScale)
+                // sp→px 由 Density 换算(自动含系统 fontScale;textLayoutFingerprint 要素)
                 fontSizePx = with(density) { settings.fontSizeSp.sp.toPx() },
-                lineHeightPx = with(density) { (settings.fontSizeSp * settings.lineHeight).sp.toPx() },
                 fontSizeSp = settings.fontSizeSp.toFloat(),
                 lineHeightMultiplier = settings.lineHeight,
+                // 图片上下留白:分页预留与 PageView 渲染同值(同 px 口径)
+                imagePaddingPx = with(density) { IMAGE_PADDING_DP.dp.toPx() },
+                // 段落间距 = 一个行高(与旧版段间空行视觉一致);分页预留与渲染同值
+                paragraphSpacingPx = with(density) {
+                    (settings.fontSizeSp * settings.lineHeight).sp.toPx()
+                },
             )
         }
-        LaunchedEffect(pageMetrics) { viewModel.setPageMetrics(pageMetrics) }
+        LaunchedEffect(layoutMetrics) { viewModel.setLayoutMetrics(layoutMetrics) }
 
-        // 真实测量引擎(Compose TextMeasurer):未注入前 VM 以等宽估算回退,不白屏
+        // 真实测量引擎(Compose TextMeasurer):与版式参数齐备后 VM 启动分页窗口
         val textMeasurer = rememberTextMeasurer()
         LaunchedEffect(textMeasurer, density) {
-            viewModel.attachMeasurer(ComposeTextMeasurer(textMeasurer, density))
+            viewModel.attachTextMeasurer(textMeasurer)
         }
 
-        // 分页未就绪(pageCount=0)时先显示加载指示,让 pager 首次组合即有页可渲。
-        if (state.pageCount <= 0) {
+        // 窗口未就绪(首次加载/重锚中)显示加载指示;就绪后三槽 Pager 接管。
+        if (window.current?.page == null) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 androidx.compose.material3.CircularProgressIndicator()
             }
@@ -285,8 +286,8 @@ fun ReaderScreen(
                     .fillMaxSize()
                     // 被动监听手势(不消费事件,pager 滑动不受影响):
                     // 按下未拖动抬起 = 切换工具栏显隐(边缘 20% 不响应)。
-                    // 翻页恒进下一页:章内正常翻页,章末由前后哨兵页协调按需加载相邻章,
-                    // 不跳过本章剩余页、不把横滑劫持为「跳章」。
+                    // 翻页恒进下一页:三槽窗口内正常翻页,跨章由调度器预取邻章页面,
+                    // 不跳过任何页、不把横滑劫持为「跳章」。
                     .pointerInput(Unit) {
                         val slop = viewConfiguration.touchSlop
                         awaitEachGesture {
@@ -307,35 +308,26 @@ fun ReaderScreen(
                         }
                     },
             ) {
-                ChapterPager(
-                    chapterIndex = state.chapterIndex,
-                    pageIndex = state.pageIndex,
-                    pageCount = pageCount,
-                    onPageSelected = viewModel::onPageSelected,
-                    onPrevChapter = { viewModel.goToAdjacentPage(-1) },
-                    onNextChapter = { viewModel.goToAdjacentPage(1) },
+                WindowPager(
+                    snapshot = window,
+                    onCommitNext = viewModel::commitNextPage,
+                    onCommitPrev = viewModel::commitPrevPage,
+                    onRebaseComplete = viewModel::markRebaseComplete,
                     pageCommands = viewModel.pageCommands,
                     modifier = Modifier.fillMaxSize(),
-                ) { page ->
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(start = H_PADDING_DP.dp, end = H_PADDING_DP.dp),
-                    ) {
-                        for (seg in viewModel.segmentsFor(state, page)) {
-                            if (seg.isImage) {
-                                EpubImage(seg.content, Modifier.padding(vertical = 8.dp))
-                            } else {
-                                Text(
-                                    text = seg.content,
-                                    style = ReaderTextStyle.body(
-                                        settings.fontSizeSp.toFloat(),
-                                        settings.lineHeight,
-                                    ),
-                                    color = paperFg,
-                                )
-                            }
-                        }
+                ) { slot ->
+                    val page = slot?.page
+                    if (page != null) {
+                        PageView(
+                            page = page,
+                            fontSizeSp = settings.fontSizeSp.toFloat(),
+                            lineHeightMultiplier = settings.lineHeight,
+                            color = paperFg,
+                            imagePaddingPx = layoutMetrics.imagePaddingPx,
+                            paragraphSpacingPx = layoutMetrics.paragraphSpacingPx,
+                            blockText = { bi -> viewModel.blockTextFor(page.chapterIndex, bi) },
+                            imageSource = { bi -> viewModel.imageSourceFor(page.chapterIndex, bi) },
+                        )
                     }
                 }
             }

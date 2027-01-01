@@ -1,6 +1,8 @@
 package io.github.johnwoo.starread.ui.reader
 
 import android.content.Context
+import android.graphics.BitmapFactory
+import androidx.compose.ui.text.TextMeasurer
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -11,25 +13,29 @@ import io.github.johnwoo.starread.data.db.BookDao
 import io.github.johnwoo.starread.data.db.BookmarkDao
 import io.github.johnwoo.starread.data.db.StarReadDatabase
 import io.github.johnwoo.starread.data.db.TocDao
-import io.github.johnwoo.starread.data.epub.EpubParser
 import io.github.johnwoo.starread.data.entity.Bookmark
 import io.github.johnwoo.starread.data.entity.TocEntry
 import io.github.johnwoo.starread.data.progress.ReadingProgressSaver
 import io.github.johnwoo.starread.data.settings.SettingsRepository
 import io.github.johnwoo.starread.data.settings.ThemeMode
 import io.github.johnwoo.starread.data.text.FormatOffsetMapper
-import io.github.johnwoo.starread.data.text.SingleChunkTextContent
-import io.github.johnwoo.starread.data.text.TextContent
 import io.github.johnwoo.starread.data.text.TextLoader
 import io.github.johnwoo.starread.data.text.TocGenerator
-import io.github.johnwoo.starread.data.text.uriStableName
+import io.github.johnwoo.starread.pagination.PageLayoutConfig
+import io.github.johnwoo.starread.pagination.TextLayoutConfig
+import io.github.johnwoo.starread.pagination.TextBlock
+import io.github.johnwoo.starread.reader.content.ReaderContent
+import io.github.johnwoo.starread.reader.scheduler.PageScheduler
+import io.github.johnwoo.starread.reader.scheduler.WindowSnapshot
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -38,41 +44,40 @@ import javax.inject.Inject
 
 data class SearchHit(val offset: Int, val context: String)
 
-/** 页内渲染段:文本或 EPUB 插图(路径缺失时渲染为占位文字)。 */
-data class ReaderSegment(val isImage: Boolean, val content: String)
-
 data class ReaderUiState(
     val loading: Boolean = true,
     val error: String? = null,
     val title: String = "",
     val textLength: Int = 0,
-    /** 当前章页数(0 = 分页参数未就绪,UI 应显示加载态);Pager 另有前后哨兵页。 */
-    val pageCount: Int = 0,
     val chapters: List<ChapterPos> = emptyList(),
+    /** 当前页所在章(窗口 current 变化时更新;TOC「当前」标记/底栏章题用)。 */
     val chapterIndex: Int = 0,
-    val pageIndex: Int = 0,
     val percent: Float = 0f,
     val bookmarks: List<Bookmark> = emptyList(),
     val searchResults: List<SearchHit> = emptyList(),
 )
 
 /**
- * 分页版式:由 UI 在布局测量后注入(px 口径,已含系统 fontScale)。
- * 变化即触发全部分章计划失效重算。
+ * 分页版式参数:由 UI 在布局测量后注入(px 口径,已含系统 fontScale)。
+ * 变化即触发窗口重锚(按当前页起点,旧 generation 任务全部作废)。
  */
-data class PageMetrics(
+data class ReaderLayoutMetrics(
     val widthPx: Float,
     val heightPx: Float,
-    /** 单字实际像素宽(已含 fontScale,UI 侧经 Density 换算)。等宽回退用。 */
+    /** 单字实际像素宽(已含 fontScale;textLayoutFingerprint 要素)。 */
     val fontSizePx: Float,
-    /** 单行实际像素高(fontSize × lineHeight × fontScale)。行数预算 = heightPx / lineHeightPx。 */
-    val lineHeightPx: Float,
     val fontSizeSp: Float,
     val lineHeightMultiplier: Float,
-) {
-    /** 每页行数:整除截断(天然留 <1 行余量),至少 2 行。 */
-    val linesPerPage: Int get() = (heightPx / lineHeightPx).toInt().coerceAtLeast(2)
-}
+    /** 图片上下留白(px,每侧):分页预留与渲染 padding 必须同值。 */
+    val imagePaddingPx: Float,
+    /**
+     * 段落间距(px,同页相邻块之间)。块模型剔除片段尾换行(幻影行治理)后,
+     * 段间空行不再由文本换行渲染,改由此间距承担;取值 = 一个行高
+     * (fontSizePx × lineHeightMultiplier),与旧版「段间一个空行」视觉一致。
+     * 分页预留(ChapterPaginator)与渲染(PageView Spacer)必须同值同口径。
+     */
+    val paragraphSpacingPx: Float,
+)
 
 @HiltViewModel
 class ReaderViewModel @Inject constructor(
@@ -171,7 +176,7 @@ class ReaderViewModel @Inject constructor(
 
     /** 事务外预计算好的新坐标系数据。 */
     private data class PreparedSwitch(
-        val newText: TextContent,
+        val newText: String,
         val toc: List<TocEntry>,
         /** (bookmarkId, 新字符偏移);百分比在事务内按新文本长度统一重算。 */
         val bookmarks: List<Pair<Long, Int>>,
@@ -184,7 +189,7 @@ class ReaderViewModel @Inject constructor(
      * 两阶段加固:
      * 1) 事务外完成全部 IO/CPU 重计算(离开 Main,避免拖动设置时卡顿);
      * 2) 单个 Room 事务落地目录/书签/书目 smartFormat;
-     * 3) 只有事务成功后才更新全局口径与内存状态。
+     * 3) 只有事务成功后才更新全局口径、内容层与内存状态,并按新偏移重锚窗口。
      * 中途异常或取消时数据库只保留旧版本或完整新版本,全局口径不提前漂移。
      */
     private fun switchSmartFormat(enabled: Boolean) {
@@ -194,7 +199,7 @@ class ReaderViewModel @Inject constructor(
                 settingsRepository.setSmartFormat(enabled)
                 return@launch
             }
-            val oldText = text
+            val oldText = fullText
             val oldLen = oldText.length
             _state.update { it.copy(loading = true, error = null) }
             try {
@@ -208,15 +213,16 @@ class ReaderViewModel @Inject constructor(
                     return@launch
                 }
                 val s = _state.value
-                val oldOffset = if (s.pageCount > 0 && s.textLength > 0) {
-                    pageStart(s.chapterIndex, s.pageIndex).coerceIn(0, oldLen)
+                val anchorOffset = scheduler.window.value.currentStartOffset
+                val oldOffset = if (anchorOffset != null && oldLen > 0) {
+                    anchorOffset.coerceIn(0, oldLen)
                 } else {
                     (s.percent * oldLen).toInt().coerceIn(0, oldLen)
                 }
                 val prepared = withContext(Dispatchers.Default) {
-                    val newText = textLoader.load(android.net.Uri.parse(book.uri), enabled).text
-                    val mapper = FormatOffsetMapper(oldText.toString(), newText.toString())
-                    val newToc = tocGenerator.generate(newText.toString()).mapIndexed { i, c ->
+                    val newText = textLoader.load(android.net.Uri.parse(book.uri), enabled).text.toString()
+                    val mapper = FormatOffsetMapper(oldText, newText)
+                    val newToc = tocGenerator.generate(newText).mapIndexed { i, c ->
                         TocEntry(bookId = bookId, title = c.title, charOffset = c.charOffset, ord = i)
                     }
                     // 书签:锚点逐个找回,找不到按百分比兜底
@@ -248,9 +254,9 @@ class ReaderViewModel @Inject constructor(
                 }
                 // 事务成功后再改全局口径:避免本书切换失败时全局设置先行漂移
                 settingsRepository.setSmartFormat(enabled)
-                text = prepared.newText
+                fullText = prepared.newText
                 val chapterList = buildChapters(tocDao.getForBook(bookId))
-                positioning = ReaderPositioning(chapterList, prepared.newText.length)
+                content = buildContent(book, chapterList, prepared.newText)
                 _state.update {
                     it.copy(loading = false, textLength = prepared.newText.length, chapters = chapterList)
                 }
@@ -269,7 +275,7 @@ class ReaderViewModel @Inject constructor(
 
     // ---------- 耳机线控翻页 ----------
 
-    private val _pageCommands = kotlinx.coroutines.flow.MutableSharedFlow<Int>(extraBufferCapacity = 4)
+    private val _pageCommands = MutableSharedFlow<Int>(extraBufferCapacity = 4)
 
     /** +1 下一页 / -1 上一页(线控按钮注入)。 */
     val pageCommands: kotlinx.coroutines.flow.Flow<Int> = _pageCommands
@@ -278,49 +284,42 @@ class ReaderViewModel @Inject constructor(
         _pageCommands.tryEmit(delta)
     }
 
+    // ---------- 内容 / 分页 ----------
+
     private var bookId: Long = -1L
-    private var text: TextContent = SingleChunkTextContent("")
+    private var fullText: String = ""
 
-    /** 分页版式(UI 注入);null = 尚未测量。 */
-    private var metrics: PageMetrics? = null
+    /** 内容层(归一化文本 + 目录 + 图片占位符 → ChapterContent);load 完成后非空。 */
+    private var content: ReaderContent? = null
 
-    /** 真实文本测量器;null = 等宽估算回退。 */
-    private var measurer: ComposeTextMeasurer? = null
-
-    /** 章索引 → 分页计划(metrics/measurer 变化即清空)。 */
-    private val plans = mutableMapOf<Int, PlannedChapter>()
-    /** EPUB 插图目录(null = TXT 或无图)。 */
-    private var imageDir: File? = null
-
-    /** EPUB 插图索引:占位符 N → 落盘文件(load 时一次构建,组合期零磁盘 IO)。 */
+    /** EPUB 插图索引:占位符 N → 落盘文件(load 时一次构建)。 */
     private var imageIndex: Map<Int, File> = emptyMap()
 
-    /** 章节/页/偏移解算器(load 完成后非空)。 */
-    private var positioning: ReaderPositioning? = null
+    /** 分页调度器:三槽窗口 + 页面准备流水线(改造方案 §4)。 */
+    private val scheduler = PageScheduler(viewModelScope)
 
-    /**
-     * 待消费的跳转偏移:分页参数(charsPerPage)尚未就绪时暂存目标位置,
-     * 首次 setCharsPerPage 时消费。修复「重开书回到第 0 页」:
-     * 旧实现在 charsPerPage=0 时直接丢弃恢复进度。
-     */
-    private var pendingJumpOffset: Int? = null
+    /** 三槽窗口快照(UI 直接消费;翻页提交/重锚/预取都经由它)。 */
+    val window: StateFlow<WindowSnapshot> = scheduler.window
+
+    /** 已注入的排版配置(null = 版式未就绪,窗口不启动)。 */
+    private var layoutCfg: PageLayoutConfig? = null
+    private var layoutMeasurer: ComposeLayoutMeasurer? = null
+    private var metrics: ReaderLayoutMetrics? = null
+
+    /** Compose 真实测量引擎(Composition 注入);null 时窗口不启动。 */
+    private var textMeasurer: TextMeasurer? = null
+
+    /** 待消费的重锚偏移:版式未就绪时暂存目标位置,首次布局注入时消费。 */
+    private var pendingAnchorOffset: Int? = null
+
+    /** 初始锚 = 上次持久化进度(load 时读入;版式就绪前的跳转/恢复都落它)。 */
+    private var initialAnchor: Int = 0
+
+    /** 下一次进度落库是否强制(跳转/重锚置位;普通翻页节流)。 */
+    private var persistForce = false
 
     /** 全文搜索任务:新查询取消旧任务,避免过期结果覆盖新结果。 */
     private var searchJob: Job? = null
-
-    private companion object {
-        /** 参与全文测量规划的章长度上限;超限退回等宽估算,防超长章主线程卡顿。 */
-        /**
-         * 全文测量的章节长度上限。
-         *
-         * 2026-12-25 Note 8 事故:62,938 字的无章节 TXT 落入等宽回退,
-         * 该路径假设「每行塞满全角字符」,无视段落行尾浪费与避头禁则
-         * (「」？,。会把整行挤短),实际行数超预算 → 页底截断。
-         * 测量路径(逐页真实排版)代价 ~1ms/页,25 万字 ~400 页一次性
-         * 尚可接受;等宽回退只留给真正的怪物文件。
-         */
-        const val MAX_MEASURED_CHARS = 250_000
-    }
 
     private val _state = MutableStateFlow(ReaderUiState())
     val state: StateFlow<ReaderUiState> = _state.asStateFlow()
@@ -328,6 +327,29 @@ class ReaderViewModel @Inject constructor(
     init {
         bookId = savedStateHandle.get<Long>("bookId") ?: -1L
         load()
+        observeWindow()
+    }
+
+    /**
+     * 窗口 → 状态/进度同步:current 页变化即更新章索引与百分比并落库。
+     * 重锚/翻页提交/预取完成都只改槽位,唯 current 的页身份变化才触发本流。
+     */
+    private fun observeWindow() {
+        viewModelScope.launch {
+            scheduler.window
+                .distinctUntilChangedBy { it.current?.page?.startCharOffset }
+                .collect { snap ->
+                    val page = snap.current?.page ?: return@collect
+                    val c = content ?: return@collect
+                    val ci = c.chapterIndexFor(page.startCharOffset)
+                    val pct = if (_state.value.textLength > 0) {
+                        page.startCharOffset.toFloat() / _state.value.textLength
+                    } else 0f
+                    _state.update { it.copy(chapterIndex = ci, percent = pct) }
+                    persistProgress(page.startCharOffset, persistForce)
+                    persistForce = false
+                }
+        }
     }
 
     private fun load() {
@@ -338,28 +360,32 @@ class ReaderViewModel @Inject constructor(
                 return@launch
             }
             try {
-                text = if (book.format == "epub") {
+                if (book.format == "epub") {
                     val epub = textLoader.loadEpub(android.net.Uri.parse(book.uri))
-                    imageDir = epub.imageDir
                     imageIndex = buildImageIndex(epub.imageDir)
-                    SingleChunkTextContent(epub.text)
+                    fullText = epub.text.toString()
                 } else {
-                    textLoader.load(android.net.Uri.parse(book.uri), book.smartFormat).text
+                    fullText = textLoader.load(android.net.Uri.parse(book.uri), book.smartFormat).text.toString()
                 }
                 val entries = tocDao.getForBook(bookId)
                 val chapters = buildChapters(entries)
-                positioning = ReaderPositioning(chapters, text.length)
+                content = buildContent(book, chapters, fullText)
+                initialAnchor = book.lastCharOffset.toInt().coerceIn(0, fullText.length.coerceAtLeast(1))
                 _state.update {
                     it.copy(
                         loading = false,
                         title = book.title,
-                        textLength = text.length,
+                        textLength = fullText.length,
                         chapters = chapters,
                     )
                 }
                 observeBookmarks(bookId)
-                // 恢复进度:charsPerPage 未就绪时由 jumpTo 暂存到 pendingJumpOffset
+                // 恢复进度:版式未就绪时由 jumpTo 暂存到 pendingAnchorOffset
                 jumpTo(book.lastCharOffset.toInt())
+                // 关键:UI 的 setLayoutMetrics/attachTextMeasurer 常在 load 完成前执行,
+                // 彼时 content == null 导致 applyLayout 提前返回;此处内容就绪后必须补调,
+                // 否则版式与测量器再无触发点 → 窗口永不启动、永久 spinner。
+                applyLayout()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -370,6 +396,33 @@ class ReaderViewModel @Inject constructor(
                 _state.update { it.copy(loading = false, error = e.message ?: "加载失败") }
             }
         }
+    }
+
+    /** 内容层构建:bookRevision 参与 PageKey/缓存键,内容版本变化即全部失效。 */
+    private fun buildContent(book: io.github.johnwoo.starread.data.entity.Book, chapters: List<ChapterPos>, text: String): ReaderContent {
+        val positioning = ReaderPositioning(chapters, text.length)
+        val rev = if (book.format == "epub") {
+            "epub|$bookId|${text.length}|${text.hashCode()}"
+        } else {
+            "txt|$bookId|${book.smartFormat}|${text.length}|${text.hashCode()}"
+        }
+        return ReaderContent(
+            bookRevision = rev,
+            fullText = text,
+            positioning = positioning,
+            imageSource = { idx -> imageIndex[idx]?.absolutePath },
+            imageDimensions = { idx -> readImageDims(idx) },
+        )
+    }
+
+    /** 图片头读取(inJustDecodeBounds,不解码像素);在调度器的 Default 线程调用。 */
+    private fun readImageDims(idx: Int): Pair<Int, Int>? {
+        val f = imageIndex[idx] ?: return null
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        return runCatching {
+            BitmapFactory.decodeFile(f.absolutePath, opts)
+            if (opts.outWidth > 0 && opts.outHeight > 0) opts.outWidth to opts.outHeight else null
+        }.getOrNull()
     }
 
     /** EPUB 插图索引:img_NNN.ext → File。目录缺失/为空时返回空 Map。 */
@@ -392,261 +445,115 @@ class ReaderViewModel @Inject constructor(
         }
     }
 
-    /**
-     * UI 注入:版式参数变化 → 仅当前章分页计划作废,按当前页起点锚定重算。
-     */
-    fun setPageMetrics(metrics: PageMetrics) {
+    /** Composition 注入真实测量引擎(rememberTextMeasurer)。与版式参数齐备后启动窗口。 */
+    fun attachTextMeasurer(measurer: TextMeasurer) {
+        if (textMeasurer === measurer) return
+        textMeasurer = measurer
+        applyLayout()
+    }
+
+    /** UI 注入版式参数:首次 → 启动窗口(按 pending/初始锚重锚);变化 → 按当前页起点重锚。 */
+    fun setLayoutMetrics(metrics: ReaderLayoutMetrics) {
         if (metrics == this.metrics) return
-        val s = _state.value
-        android.util.Log.d(
-            "StarRead",
-            "setPageMetrics: h ${this.metrics?.heightPx} -> ${metrics.heightPx} " +
-                "(w ${this.metrics?.widthPx} -> ${metrics.widthPx}) " +
-                "font ${this.metrics?.fontSizeSp} -> ${metrics.fontSizeSp} " +
-                "at chapter=${s.chapterIndex} page=${s.pageIndex}",
-        )
-        val anchor = pendingJumpOffset
-            ?: plans[s.chapterIndex]?.starts?.getOrNull(s.pageIndex)
         this.metrics = metrics
-        plans.clear()
-        if (positioning == null) return
-        if (anchor != null) jumpTo(anchor) else updatePageCount()
+        applyLayout()
     }
 
-    /** Composition 侧注入真实测量器(rememberTextMeasurer 适配)。未注入时退化为等宽估算。 */
-    fun attachMeasurer(measurer: ComposeTextMeasurer) {
-        if (this.measurer === measurer) return
-        this.measurer = measurer
-        plans.clear()
-        if (positioning == null) return
-        val pending = pendingJumpOffset
-        if (pending != null) jumpTo(pending) else updatePageCount()
-    }
-
-    private fun updatePageCount() {
-        if (positioning == null) return
-        _state.update { it.copy(pageCount = ensurePlan(it.chapterIndex).pageCount) }
-    }
-
-    /** 一章的分页计划:绝对页起点(升序,首个 = 章起点)。 */
-    private data class PlannedChapter(val pageCount: Int, val starts: IntArray) {
-
-        /** offset 所在页:最后一个 start ≤ offset 的页。 */
-        fun pageIndexOf(offset: Int): Int {
-            var lo = 0
-            var hi = starts.size - 1
-            var best = 0
-            while (lo <= hi) {
-                val mid = (lo + hi) / 2
-                if (starts[mid] <= offset) {
-                    best = mid
-                    lo = mid + 1
-                } else {
-                    hi = mid - 1
-                }
-            }
-            return best
-        }
-    }
-
-    private fun ensurePlan(chapterIndex: Int): PlannedChapter {
-        plans[chapterIndex]?.let { return it }
-        val positioning = positioning
-            ?: return PlannedChapter(1, intArrayOf(0))
-        val start = positioning.chapterStart(chapterIndex).toInt()
-        val end = positioning.chapterEnd(chapterIndex)
-        val len = (end - start).coerceAtLeast(0)
-        val m = metrics
-        val meas = measurer
-        val path: String
-        val starts: IntArray = when {
-            len == 0 -> { path = "empty"; intArrayOf(start) }
-            m == null || meas == null -> { path = "pending"; intArrayOf(start) }
-            len > MAX_MEASURED_CHARS -> { path = "uniform"; uniformStarts(start, len, m) }
-            else -> {
-                path = "measured"
-                val rel = io.github.johnwoo.starread.pagination.PagePlanner.planChapter(
-                    text.subSequence(start, end).toString(),
-                    m.widthPx,
-                    m.heightPx,
-                    io.github.johnwoo.starread.pagination.TextMeasurer.Style(
-                        fontSizeSp = m.fontSizeSp,
-                        lineHeightMultiplier = m.lineHeightMultiplier,
-                    ),
-                    meas,
-                )
-                IntArray(rel.size) { start + rel[it] }
-            }
-        }
-        android.util.Log.d(
-            "StarRead",
-            "plan ch=$chapterIndex path=$path len=$len budget=${m?.widthPx}x${m?.heightPx} " +
-                "-> pages=${starts.size}",
+    /**
+     * 布局要素齐备 → 构建配置并交给调度器。
+     * 首次:窗口为空,按 pendingAnchor(或初始进度锚)重锚;
+     * 后续(字号/行距/宽度变化):updateLayout 按当前页起点重锚,旧 generation 任务作废。
+     */
+    private fun applyLayout() {
+        val c = content ?: return
+        val tm = textMeasurer ?: return
+        val m = metrics ?: return
+        val cfg = PageLayoutConfig(
+            widthPx = m.widthPx,
+            heightPx = m.heightPx,
+            text = TextLayoutConfig(
+                widthPx = m.widthPx,
+                fontSizeSp = m.fontSizeSp,
+                lineHeightMultiplier = m.lineHeightMultiplier,
+                fingerprint = "w${m.widthPx}fp${m.fontSizePx}fs${m.fontSizeSp}lh${m.lineHeightMultiplier}v1",
+            ),
+            fingerprint =
+                "h${m.heightPx}g$BOTTOM_GUARD_PX i${m.imagePaddingPx} p${m.paragraphSpacingPx}v1",
+            paragraphSpacingPx = m.paragraphSpacingPx,
+            bottomGuardPx = BOTTOM_GUARD_PX,
+            imagePaddingPx = m.imagePaddingPx,
         )
-        val plan = PlannedChapter(starts.size, starts)
-        plans[chapterIndex] = plan
-        return plan
+        val first = layoutCfg == null
+        layoutCfg = cfg
+        layoutMeasurer = ComposeLayoutMeasurer(tm)
+        scheduler.setDependencies { content }
+        // 必须先注入 config/measurer:首次分支此前只调 setDependencies + reanchor,
+        // 调度器的 config/measurer 一直为 null → prepareWindow 提前返回 → 永久 spinner。
+        // updateLayout 在窗口尚无 current 时只注入依赖、不重锚,故首次安全。
+        scheduler.updateLayout(cfg, layoutMeasurer!!)
+        if (first) {
+            val anchor = pendingAnchorOffset
+                ?: scheduler.window.value.currentStartOffset
+                ?: initialAnchor
+            pendingAnchorOffset = null
+            scheduler.reanchor(anchor)
+        }
     }
 
-    /**
-     * 等宽回退:charsPerLine × linesPerPage(与旧 ReaderScreen 公式一致)。
-     * 只作怪物文件兜底;常规章一律走真实测量路径。
-     */
-    private fun uniformStarts(start: Int, len: Int, m: PageMetrics): IntArray {
-        val charsPerLine = (m.widthPx / m.fontSizePx).toInt().coerceAtLeast(1)
-        val charsPerPage = (charsPerLine * m.linesPerPage * 0.95f).toInt().coerceAtLeast(1)
-        val pages = (len + charsPerPage - 1) / charsPerPage
-        return IntArray(pages) { start + it * charsPerPage }
+    private companion object {
+        /** 底部安全边距(px):沿用 PageCut.BOTTOM_GUARD_PX,防压线截行(改造方案迁移)。 */
+        const val BOTTOM_GUARD_PX = 4f
     }
 
-    /** 章内某页的起点偏移;计划缺失时回退章起点。 */
-    private fun pageStart(chapter: Int, page: Int): Int =
-        plans[chapter]?.starts?.getOrNull(page) ?: chapterStart(chapter).toInt()
-
-    private fun chapterStart(index: Int): Long = positioning?.chapterStart(index) ?: 0L
-
-    /** 跳转到全局字符偏移(目录跳转/书签/进度恢复共用),落位到所在章的页。 */
+    /** 跳转到全局字符偏移(目录跳转/书签/搜索/百分比/进度恢复共用),重锚窗口。 */
     fun jumpTo(offset: Int) {
-        val pos = positioning
-        val m = metrics
-        if (pos == null || m == null || pos.textLength <= 0) {
-            pendingJumpOffset = offset
-            return
-        }
-        val safe = offset.coerceIn(0, pos.textLength - 1)
-        val chapterIndex = pos.chapterIndexFor(safe)
-        val plan = ensurePlan(chapterIndex)
-        val pageIndex = plan.pageIndexOf(safe)
-        val charOffset = plan.starts[pageIndex]
-        pendingJumpOffset = null
-        _state.update {
-            it.copy(
-                chapterIndex = chapterIndex,
-                pageIndex = pageIndex,
-                percent = charOffset.toFloat() / pos.textLength,
-                pageCount = plan.pageCount,
-            )
-        }
-        persistProgress(charOffset, force = true)
-    }
-
-    /**
-     * Pager 落位回调(含前后哨兵页):
-     * - 哨兵以外的页:当前章内翻页;
-     * - 尾部哨兵:下一章存在则按需加载并落其首页,否则留在末页;
-     * - 头部哨兵:上一章存在则加载并落其末页,否则留在首页。
-     * 语义恒为「翻到下一页/上一页」,不跳过本章任何页面,也不把横滑劫持为跳章。
-     */
-    fun onPagerPageSelected(pagerPage: Int) {
-        val s = _state.value
-        val n = s.pageCount
-        when {
-            n <= 0 -> return
-            pagerPage in 1..n -> onPageSelected(pagerPage - 1)
-            pagerPage == n + 1 -> goToAdjacentPage(1)
-            pagerPage == 0 -> goToAdjacentPage(-1)
-        }
-    }
-
-    /** 跨章衔接:只按需测量目标章一章,不预计算其他章页数;返回是否成功切章。 */
-    internal fun goToAdjacentPage(delta: Int): Boolean {
-        val pos = positioning ?: return false
-        val target = _state.value.chapterIndex + delta
-        if (target !in 0 until pos.chapters.size) return false
-        val plan = ensurePlan(target)
-        val page = if (delta > 0) 0 else (plan.pageCount - 1).coerceAtLeast(0)
-        val charOffset = plan.starts[page]
-        pendingJumpOffset = null
-        _state.update {
-            it.copy(
-                chapterIndex = target,
-                pageIndex = page,
-                pageCount = plan.pageCount,
-                percent = if (it.textLength > 0) charOffset.toFloat() / it.textLength else 0f,
-            )
-        }
-        persistProgress(charOffset, force = true)
-        return true
-    }
-
-    fun onPageSelected(page: Int) {
-        val s = _state.value
-        if (page == s.pageIndex) return
-        _state.update { it.copy(pageIndex = page) }
-        val charOffset = pageStart(s.chapterIndex, page)
-        _state.update {
-            it.copy(percent = if (s.textLength > 0) charOffset.toFloat() / s.textLength else 0f)
-        }
-        persistProgress(charOffset)
-    }
-
-    /**
-     * 当前页渲染分段:EPUB 的 \uE000N\uE001 图像占位符拆为 IMAGE 段,
-     * content = 图片文件绝对路径(未落盘时为 "missing:N" 由 UI 显示占位)。
-     *
-     * [s] 必须由调用方传入**可观察的** UiState:pager 内容槽不订阅
-     * _state.value(非 snapshot 读取),故状态以参数显式传入,确保
-     * charsPerPage/章节变化时内容槽能正确重组。
-     */
-    fun segmentsFor(s: ReaderUiState, page: Int): List<ReaderSegment> {
-        val n = s.pageCount
-        if (n <= 0) return emptyList()
-        // 前后哨兵页分别复用本章首/末页内容,滑动跨章时不露白
-        val interior = when {
-            page <= 0 -> 0
-            page > n -> n - 1
-            else -> page - 1
-        }
-        val start = pageStart(s.chapterIndex, interior).coerceIn(0, text.length)
-        val end = if (interior + 1 < n) {
-            pageStart(s.chapterIndex, interior + 1).coerceIn(0, text.length)
+        val len = fullText.length
+        if (len <= 0) return
+        val safe = offset.coerceIn(0, len - 1)
+        persistForce = true
+        if (layoutCfg != null) {
+            pendingAnchorOffset = null
+            scheduler.reanchor(safe)
         } else {
-            minOf(positioning?.chapterEnd(s.chapterIndex)?.toInt() ?: text.length, text.length)
+            pendingAnchorOffset = safe
         }
-        if (end <= start) return emptyList()
-        val slice = text.subSequence(start, end).toString()
-        if (imageDir == null) {
-            // TXT:占位符即使意外出现也按文本渲染
-            return listOf(ReaderSegment(false, slice))
-        }
-        val segments = mutableListOf<ReaderSegment>()
-        val buf = StringBuilder()
-        var i = 0
-        while (i < slice.length) {
-            if (slice[i] == EpubParser.IMG_OPEN) {
-                val j = slice.indexOf(EpubParser.IMG_CLOSE, i + 1)
-                val rawIdx = if (j > 0) slice.substring(i + 1, j) else null
-                val idx = rawIdx?.toIntOrNull()
-                if (buf.isNotEmpty()) {
-                    segments += ReaderSegment(false, buf.toString())
-                    buf.clear()
-                }
-                segments += ReaderSegment(
-                    true,
-                    idx?.let { imageIndex[it]?.absolutePath } ?: "missing:${rawIdx ?: "?"}",
-                )
-                i = if (j > 0) j + 1 else i + 1
-            } else {
-                buf.append(slice[i])
-                i++
-            }
-        }
-        if (buf.isNotEmpty()) segments += ReaderSegment(false, buf.toString())
-        return segments
     }
-
-    /** 兼容入口:UI 之外(调试/测试)按当前状态取分段。 */
-    fun pageSegments(page: Int): List<ReaderSegment> = segmentsFor(_state.value, page)
 
     fun goToPercent(percent: Float) {
-        val offset = (percent * _state.value.textLength).toInt()
-        jumpTo(offset)
+        jumpTo((_state.value.textLength * percent).toInt())
+    }
+
+    // ---------- 翻页提交(WindowPager 手势落定/线控调用) ----------
+
+    /** 向前翻页提交:目标槽未 GestureReady 或书末 → false(不提交,Pager 弹回)。 */
+    fun commitNextPage(): Boolean = scheduler.goNext()
+
+    /** 向后翻页提交:目标槽未 GestureReady 或书首 → false(不提交,Pager 弹回)。 */
+    fun commitPrevPage(): Boolean = scheduler.goPrev()
+
+    /** Pager 完成无动画归位:开放新手势(rebase 事务结束)。 */
+    fun markRebaseComplete() = scheduler.markRebaseComplete()
+
+    // ---------- 渲染辅助(窗口槽位消费) ----------
+
+    /** 片段 → 文本块内容(渲染 Text 切片用);章内容未构建/块缺失返回 null。 */
+    fun blockTextFor(chapterIndex: Int, blockIndex: Int): String? {
+        val ch = content?.peekChapter(chapterIndex) ?: return null
+        val block = ch.blocks.getOrNull(blockIndex) as? TextBlock ?: return null
+        return block.text
+    }
+
+    /** 片段 → 图片落盘路径;null = 资源缺失(UI 渲染占位文字)。 */
+    fun imageSourceFor(chapterIndex: Int, blockIndex: Int): String? {
+        val ch = content?.peekChapter(chapterIndex) ?: return null
+        val block = ch.blocks.getOrNull(blockIndex) as? io.github.johnwoo.starread.pagination.ImageBlock
+            ?: return null
+        return block.source
     }
 
     fun addBookmark() {
+        val charOffset = scheduler.window.value.currentStartOffset ?: return
         val s = _state.value
-        if (s.pageCount <= 0) return
-        val charOffset = pageStart(s.chapterIndex, s.pageIndex)
         viewModelScope.launch {
             bookmarkDao.insert(
                 Bookmark(
@@ -670,7 +577,7 @@ class ReaderViewModel @Inject constructor(
             _state.update { it.copy(searchResults = emptyList()) }
             return
         }
-        val hay = text.toString() // SingleChunkTextContent 直接返回底层 String,零额外拷贝
+        val hay = fullText
         val job = viewModelScope.launch {
             // 全书 indexOf 是 CPU 密集活,放 Default 池,大文件不卡主线程
             val hits = withContext(Dispatchers.Default) {
@@ -693,14 +600,15 @@ class ReaderViewModel @Inject constructor(
 
     /** 进度写库:普通翻页节流;跳转/后台/退页强制立即写;由 Application 级 Saver 串行落库。 */
     private fun persistProgress(charOffset: Int, force: Boolean = false) {
+        if (bookId <= 0) return
         progressSaver.save(bookId, charOffset, _state.value.percent, force)
     }
 
     /** 离开页面/切后台时强制保存当前页进度。 */
     fun flushProgress() {
-        val s = _state.value
-        if (bookId > 0 && s.pageCount > 0 && s.textLength > 0) {
-            persistProgress(pageStart(s.chapterIndex, s.pageIndex), force = true)
+        val charOffset = scheduler.window.value.currentStartOffset
+        if (bookId > 0 && charOffset != null) {
+            persistProgress(charOffset, force = true)
         }
     }
 

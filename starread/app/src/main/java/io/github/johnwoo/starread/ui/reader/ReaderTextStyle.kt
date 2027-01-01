@@ -10,8 +10,8 @@ import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 
 /**
- * 正文样式的**唯一来源**:渲染([ReaderScreen] 的 Text)与分页测量
- * ([ComposeTextMeasurer])共用本工厂,杜绝两处样式定义漂移。
+ * 正文样式的**唯一来源**:渲染([PageView] 的 Text)与分页测量
+ * ([ComposeLayoutMeasurer])共用本工厂,杜绝两处样式定义漂移。
  *
  * - fontFamily/fontWeight/letterSpacing 显式钉死:渲染侧 Text 若省略会继承
  *   LocalTextStyle(MaterialTheme),测量侧却是全新 TextStyle——这些字段

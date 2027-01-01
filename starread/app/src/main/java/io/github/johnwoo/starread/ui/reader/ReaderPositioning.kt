@@ -3,9 +3,12 @@ package io.github.johnwoo.starread.ui.reader
 import io.github.johnwoo.starread.data.entity.TocEntry
 
 /**
- * 章节位置(含无目录时的虚拟「正文开头」)。纯数据,定位解算与 UI 共用。
+ * 章节位置(含无目录合成「正文开头」)。纯数据,定位解算与 UI 共用。
+ *
+ * [synthesized] = true 表示无目录时合成的虚拟章(标题非真实文本内容),
+ * 内容层据此跳过「章标题块」升级。
  */
-data class ChapterPos(val title: String, val start: Long, val level: Int = 0)
+data class ChapterPos(val title: String, val start: Long, val level: Int = 0, val synthesized: Boolean = false)
 
 /**
  * DB 目录 → 阅读章节列表。
@@ -16,7 +19,7 @@ data class ChapterPos(val title: String, val start: Long, val level: Int = 0)
  */
 internal fun buildReaderChapters(entries: List<TocEntry>): List<ChapterPos> = buildList {
     if (entries.isEmpty()) {
-        add(ChapterPos("正文开头", 0))
+        add(ChapterPos("正文开头", 0, synthesized = true))
         return@buildList
     }
     entries.forEachIndexed { i, e ->
@@ -36,15 +39,6 @@ class ReaderPositioning(
     val chapters: List<ChapterPos>,
     val textLength: Int,
 ) {
-
-    /** 一次解算的完整结果。 */
-    data class Position(
-        val chapterIndex: Int,
-        val pageIndex: Int,
-        /** 页起点的法定全局字符偏移。 */
-        val charOffset: Int,
-        val percent: Float,
-    )
 
     /**
      * 偏移 → 所在章:取 start ≤ offset 中 **start 最大** 的条目;
@@ -74,45 +68,5 @@ class ReaderPositioning(
         val myStart = chapterStart(index)
         val next = chapters.firstOrNull { it.start > myStart }?.start ?: textLength.toLong()
         return maxOf(myStart.toInt(), next.toInt())
-    }
-
-    /**
-     * 章内页数。空章返回 1:与 HorizontalPager 的 pageCount ≥ 1 约束保持一致,
-     * 也消除旧版 pagesInCurrentChapter 返回 0 与 jumpTo 内 maxOf(1,…) 的两端不一致。
-     */
-    fun pagesInChapter(index: Int, charsPerPage: Int): Int {
-        if (charsPerPage <= 0) return 1
-        val span = (chapterEnd(index) - chapterStart(index).toInt()).coerceAtLeast(0)
-        return maxOf(1, (span + charsPerPage - 1) / charsPerPage)
-    }
-
-    /**
-     * 偏移 → 完整定位。越界自动钳制;textLength = 0 或 charsPerPage ≤ 0 时返回 null
-     * (调用方应推迟解算,而不是丢弃目标位置)。
-     */
-    fun positionFor(offset: Int, charsPerPage: Int): Position? {
-        if (charsPerPage <= 0 || textLength <= 0) return null
-        val safe = offset.coerceIn(0, textLength - 1)
-        val chapterIndex = chapterIndexFor(safe)
-        val start = chapterStart(chapterIndex).toInt()
-        val pageCount = pagesInChapter(chapterIndex, charsPerPage)
-        val pageIndex = ((safe - start) / charsPerPage).coerceIn(0, pageCount - 1)
-        val charOffset = start + pageIndex * charsPerPage
-        return Position(
-            chapterIndex = chapterIndex,
-            pageIndex = pageIndex,
-            charOffset = charOffset,
-            percent = charOffset.toFloat() / textLength,
-        )
-    }
-
-    /**
-     * (章, 页) → 页起点字符偏移。用于字号/窗口变化后保持阅读位置锚点。
-     * 结果钳制在 [0, textLength],避免旧章数据残留时越界。
-     */
-    fun anchorOf(chapterIndex: Int, pageIndex: Int, charsPerPage: Int): Int {
-        if (charsPerPage <= 0) return 0
-        val raw = chapterStart(chapterIndex) + pageIndex.toLong() * charsPerPage
-        return raw.coerceIn(0L, textLength.coerceAtLeast(0).toLong()).toInt()
     }
 }
