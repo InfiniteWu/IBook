@@ -74,6 +74,11 @@ fun HomeScreen(
     val notice by viewModel.notice.collectAsStateWithLifecycle()
     val transferUrl by viewModel.transferUrl.collectAsStateWithLifecycle()
     val selecting = selectedIds.isNotEmpty()
+    // 继续阅读大卡:取最近读过且有进度的书,完全基于本地字段,零外联
+    val continueBook = remember(books) {
+        books.filter { it.progressPercent > 0f || it.lastCharOffset > 0L }
+            .maxByOrNull { it.lastReadAt ?: 0L }
+    }
 
     var renameTarget by remember { mutableStateOf<Long?>(null) }
     var renameText by remember { mutableStateOf("") }
@@ -233,20 +238,38 @@ fun HomeScreen(
                     modifier = Modifier.fillMaxSize().padding(padding),
                 ) {
                     // 固定 4 列海报网格;占位行按视口精确推算,
-                    // 书少时内容恰好一屏高 → 不可拖拽滚动
+                    // 书少时内容恰好一屏高 → 不可拖拽滚动(大卡高度需从可用高度扣除)
                     val hGap = 10.dp
                     val vGap = 14.dp
                     val posterW = (maxWidth - 24.dp - hGap * 3) / 4f
                     val posterH = posterW / POSTER_RATIO
                     val rowH = posterH + 40.dp // 海报 + 书名行 + 行距(略保守防溢出)
-                    val usable = maxHeight - 8.dp - 96.dp // 扣 contentPadding
+                    val heroH = if (continueBook != null && !selecting) 166.dp else 0.dp
+                    val usable = maxHeight - 8.dp - 96.dp - heroH // 扣 contentPadding 与大卡
                     val rowsForBooks = (books.size + 3) / 4
                     val rowsFit = (usable / rowH).toInt().coerceAtLeast(rowsForBooks)
                     val filler = (rowsFit - rowsForBooks) * 4
 
-                    androidx.compose.foundation.lazy.grid.LazyVerticalGrid(
-                        columns = androidx.compose.foundation.lazy.grid.GridCells.Fixed(4),
-                        modifier = Modifier.fillMaxSize(),
+                    Column(Modifier.fillMaxSize()) {
+                        if (continueBook != null && !selecting) {
+                            ContinueReadingCard(
+                                book = continueBook,
+                                onClick = {
+                                    if (!continueBook.uriValid) {
+                                        reauthTarget = continueBook.id
+                                        reauthPicker.launch(arrayOf("*/*"))
+                                    } else {
+                                        onOpenBook(continueBook.id)
+                                    }
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 4.dp),
+                            )
+                        }
+                        androidx.compose.foundation.lazy.grid.LazyVerticalGrid(
+                            columns = androidx.compose.foundation.lazy.grid.GridCells.Fixed(4),
+                            modifier = Modifier.fillMaxWidth().weight(1f),
                         verticalArrangement = Arrangement.spacedBy(vGap),
                         horizontalArrangement = Arrangement.spacedBy(hGap),
                         contentPadding = androidx.compose.foundation.layout.PaddingValues(
@@ -278,8 +301,9 @@ fun HomeScreen(
                             // 占位:与海报同尺寸的空格(无内容,仅作墙面延伸)
                             Box(Modifier.fillMaxWidth().aspectRatio(POSTER_RATIO))
                         }
+                        }
                     }
-                }
+                    }
                 }
             }
             if (importStatus != null) {

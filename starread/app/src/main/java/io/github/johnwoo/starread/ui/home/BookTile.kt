@@ -177,7 +177,7 @@ private fun androidx.compose.foundation.layout.BoxScope.StateDot(
 
 /** 封面位图:磁盘路径 → 降采样(长边 ≤480px)解码;路径为空返回 null。 */
 @Composable
-private fun rememberCover(book: Book): ImageBitmap? {
+internal fun rememberCover(book: Book): ImageBitmap? {
     val path = book.coverPath
     val state = produceState<ImageBitmap?>(initialValue = null, key1 = path) {
         value = path?.let { p ->
@@ -204,7 +204,7 @@ private val placeholderPalette = listOf(
     Color(0xFFA0526B), // 玫
 )
 
-private fun placeholderColor(id: Long): Color =
+internal fun placeholderColor(id: Long): Color =
     placeholderPalette[((id % placeholderPalette.size) + placeholderPalette.size).toInt() % placeholderPalette.size]
 
 /** 封面位图:磁盘路径 → 降采样(长边 ≤480px)解码;路径为空返回 null。 */

@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -48,6 +49,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
@@ -604,97 +606,98 @@ private fun SettingsSheet(
             }
             HorizontalDivider()
 
-            // ── 排版 ──
+            // ── 排版:胶囊分段控件(字号步进 + 行距/排版档位) ──
             Column(
-                Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+                Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                SectionLabel("字号")
+                CapsuleStepper(
+                    valueText = "${settings.fontSizeSp}sp",
+                    canDecrease = settings.fontSizeSp > 12,
+                    canIncrease = settings.fontSizeSp < 32,
+                    onDecrease = { onFontSize((settings.fontSizeSp - 2).coerceIn(12, 32)) },
+                    onIncrease = { onFontSize((settings.fontSizeSp + 2).coerceIn(12, 32)) },
+                )
+
+                SectionLabel("行距")
+                val lhOptions = optionsWithCurrent(listOf(1.2f, 1.4f, 1.8f, 2.2f), settings.lineHeight)
+                CapsuleTrack(
+                    options = lhOptions.map { v ->
+                        when (v) {
+                            1.2f -> "紧凑"
+                            1.4f -> "标准"
+                            1.8f -> "宽松"
+                            2.2f -> "超宽"
+                            else -> String.format("%.1f", v)
+                        }
+                    },
+                    selectedIndex = lhOptions.indexOf(settings.lineHeight),
+                    onSelect = { onLineHeight(lhOptions[it]) },
+                )
+
                 SectionLabel("排版")
-                SliderRow("字号", "${settings.fontSizeSp}sp") {
-                    Slider(
-                        value = settings.fontSizeSp.toFloat(),
-                        onValueChange = { onFontSize(it.toInt()) },
-                        valueRange = 12f..32f,
-                    )
-                }
-                SliderRow("行距", String.format("%.1f", settings.lineHeight)) {
-                    Slider(
-                        value = settings.lineHeight,
-                        onValueChange = onLineHeight,
-                        valueRange = 1.0f..2.4f,
-                    )
-                }
-                ChoiceRow("排版") {
-                    ChoiceButton(
-                        label = "智能",
-                        selected = settings.smartFormat,
-                        chipColor = null,
-                        onClick = { onSmartFormat(true) },
-                    )
-                    ChoiceButton(
-                        label = "原文",
-                        selected = !settings.smartFormat,
-                        chipColor = null,
-                        onClick = { onSmartFormat(false) },
-                    )
-                }
+                CapsuleTrack(
+                    options = listOf("智能", "原文"),
+                    selectedIndex = if (settings.smartFormat) 0 else 1,
+                    onSelect = { onSmartFormat(it == 0) },
+                )
                 Text(
                     "作为新书默认排版,并立即重排当前 TXT 的目录/书签/阅读位置;EPUB 不受影响",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            HorizontalDivider(Modifier.padding(top = 4.dp))
+            HorizontalDivider()
 
-            // ── 显示 ──
+            // ── 显示:页色/主题胶囊 + 亮度滑杆(连续量) ──
             Column(
-                Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+                Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                SectionLabel("显示")
-                SliderRow(
-                    "亮度",
-                    if (settings.brightness < 0) "跟随系统" else "${(settings.brightness * 100).toInt()}%",
-                ) {
+                SectionLabel("页色")
+                val tints = io.github.johnwoo.starread.data.settings.PaperTint.entries
+                CapsuleTrack(
+                    options = tints.map { tint ->
+                        when (tint) {
+                            io.github.johnwoo.starread.data.settings.PaperTint.FOLLOW -> "跟主题"
+                            io.github.johnwoo.starread.data.settings.PaperTint.SEPIA -> "米黄"
+                            io.github.johnwoo.starread.data.settings.PaperTint.GREEN -> "豆绿"
+                        }
+                    },
+                    selectedIndex = tints.indexOf(settings.paperTint),
+                    onSelect = { onPaperTint(tints[it]) },
+                )
+
+                SectionLabel("主题")
+                val modes = ThemeMode.entries
+                CapsuleTrack(
+                    options = modes.map { mode ->
+                        when (mode) {
+                            ThemeMode.SYSTEM -> "跟随系统"
+                            ThemeMode.LIGHT -> "日间"
+                            ThemeMode.DARK -> "夜间"
+                        }
+                    },
+                    selectedIndex = modes.indexOf(settings.themeMode),
+                    onSelect = { onThemeMode(modes[it]) },
+                )
+
+                SectionLabel("亮度")
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        if (settings.brightness < 0) "跟随系统" else "${(settings.brightness * 100).toInt()}%",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(end = 8.dp),
+                    )
                     Slider(
                         value = if (settings.brightness < 0) 1f else settings.brightness,
                         onValueChange = onBrightness,
                         valueRange = 0.3f..1f,
+                        modifier = Modifier.weight(1f),
                     )
                     if (settings.brightness >= 0) {
-                        TextButton(onClick = { onBrightness(-1f) }) { Text("恢复跟随系统") }
-                    }
-                }
-                ChoiceRow("页色") {
-                    io.github.johnwoo.starread.data.settings.PaperTint.entries.forEach { tint ->
-                        ChoiceButton(
-                            label = when (tint) {
-                                io.github.johnwoo.starread.data.settings.PaperTint.FOLLOW -> "跟主题"
-                                io.github.johnwoo.starread.data.settings.PaperTint.SEPIA -> "米黄"
-                                io.github.johnwoo.starread.data.settings.PaperTint.GREEN -> "豆绿"
-                            },
-                            selected = settings.paperTint == tint,
-                            chipColor = when (tint) {
-                                io.github.johnwoo.starread.data.settings.PaperTint.FOLLOW -> null
-                                io.github.johnwoo.starread.data.settings.PaperTint.SEPIA -> Color(0xFFF5EFDF)
-                                io.github.johnwoo.starread.data.settings.PaperTint.GREEN -> Color(0xFFEDF4E6)
-                            },
-                            onClick = { onPaperTint(tint) },
-                        )
-                    }
-                }
-                ChoiceRow("主题") {
-                    ThemeMode.entries.forEach { mode ->
-                        ChoiceButton(
-                            label = when (mode) {
-                                ThemeMode.SYSTEM -> "跟随系统"
-                                ThemeMode.LIGHT -> "日间"
-                                ThemeMode.DARK -> "夜间"
-                            },
-                            selected = settings.themeMode == mode,
-                            chipColor = null,
-                            onClick = { onThemeMode(mode) },
-                        )
+                        TextButton(onClick = { onBrightness(-1f) }) { Text("跟随系统") }
                     }
                 }
             }
@@ -734,20 +737,18 @@ private fun SettingsSheet(
             }
             HorizontalDivider()
 
-            // ── 提醒 ──
+            // ── 提醒:胶囊档位(替代离散 Slider) ──
             Column(
-                Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+                Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                SectionLabel("提醒")
-                SliderRow("休息提醒", if (settings.restMinutes == 0) "关" else "${settings.restMinutes} 分钟") {
-                    Slider(
-                        value = settings.restMinutes.toFloat(),
-                        onValueChange = { onRestMinutes(it.toInt()) },
-                        valueRange = 0f..90f,
-                        steps = 6,
-                    )
-                }
+                SectionLabel("休息提醒")
+                val restOptions = optionsWithCurrent(listOf(0, 15, 30, 60), settings.restMinutes)
+                CapsuleTrack(
+                    options = restOptions.map { m -> if (m == 0) "关" else "$m 分钟" },
+                    selectedIndex = restOptions.indexOf(settings.restMinutes),
+                    onSelect = { onRestMinutes(restOptions[it]) },
+                )
             }
             HorizontalDivider()
 
@@ -791,60 +792,121 @@ private fun SectionLabel(text: String) {
     )
 }
 
-/** 滑块 + 两端对齐的标签/数值行(Alignment:所有滑块统一)。 */
+/**
+ * 胶囊分段控件(借鉴成熟阅读器 UI):浅色轨道 + 白色浮起选中胶囊,
+ * 等宽选项、大触控热区;选中态仅靠底色与字重区分,视觉噪音低。
+ * 颜色取自 MaterialTheme,自动适配日间/夜间主题。
+ */
 @Composable
-private fun SliderRow(label: String, valueText: String, content: @Composable () -> Unit) {
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-        Text(label)
-        Text(valueText, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    }
-    content()
-}
-
-/** 选项行:标签 + 等距按钮组(Repetition:页色/主题共用)。 */
-@Composable
-private fun ChoiceRow(label: String, content: @Composable () -> Unit) {
+private fun CapsuleTrack(
+    options: List<String>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+) {
     Row(
-        Modifier.fillMaxWidth().padding(vertical = 2.dp),
+        Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(50))
+            .padding(3.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(label, modifier = Modifier.padding(end = 8.dp))
-        content()
-    }
-}
-
-/** 统一选中样式:primary 色 + 加粗;可带 12dp 色片。 */
-@Composable
-private fun ChoiceButton(
-    label: String,
-    selected: Boolean,
-    chipColor: Color?,
-    onClick: () -> Unit,
-) {
-    TextButton(onClick = onClick) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            if (chipColor != null) {
-                androidx.compose.foundation.layout.Box(
-                    Modifier
-                        .padding(end = 4.dp)
-                        .size(12.dp)
-                        .background(chipColor, androidx.compose.foundation.shape.CircleShape)
-                        .border(
-                            width = 1.dp,
-                            color = if (selected) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.outlineVariant
-                            },
-                            shape = androidx.compose.foundation.shape.CircleShape,
-                        ),
+        options.forEachIndexed { i, label ->
+            val selected = i == selectedIndex
+            Box(
+                Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(50))
+                    .background(
+                        if (selected) MaterialTheme.colorScheme.surface else Color.Transparent,
+                        RoundedCornerShape(50),
+                    )
+                    .clickable(enabled = !selected) { onSelect(i) }
+                    .padding(vertical = 10.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    label,
+                    fontSize = 14.sp,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                    color = if (selected) {
+                        MaterialTheme.colorScheme.onSurface
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    maxLines = 1,
                 )
             }
-            Text(
-                label,
-                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-            )
         }
     }
 }
+
+/**
+ * 字号步进胶囊:`A− | 当前值 | A+`,同轨道语汇;
+ * 每次点击恰好一档(2sp),避免连续 Slider 拖动引发逐帧重锚。
+ */
+@Composable
+private fun CapsuleStepper(
+    valueText: String,
+    canDecrease: Boolean,
+    canIncrease: Boolean,
+    onDecrease: () -> Unit,
+    onIncrease: () -> Unit,
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(50))
+            .padding(3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        StepperCell("A−", canDecrease, onDecrease)
+        Box(
+            Modifier.weight(1f).padding(vertical = 10.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                valueText,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+        }
+        StepperCell("A+", canIncrease, onIncrease)
+    }
+}
+
+@Composable
+private fun RowScope.StepperCell(
+    label: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    Box(
+        Modifier
+            .weight(1f)
+            .clip(RoundedCornerShape(50))
+            .background(
+                if (enabled) MaterialTheme.colorScheme.surface else Color.Transparent,
+                RoundedCornerShape(50),
+            )
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(vertical = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            label,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Bold,
+            color = if (enabled) {
+                MaterialTheme.colorScheme.onSurface
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+            },
+        )
+    }
+}
+
+/** 离散档位若不等于预设值,把当前值补成一档,避免无选中态/静默改用户设置。 */
+private fun <T> optionsWithCurrent(base: List<T>, current: T): List<T> =
+    if (current in base) base else base + current
+
